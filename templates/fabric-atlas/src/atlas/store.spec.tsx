@@ -8,6 +8,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ATLAS_CONFIG } from "./config";
 import { buildAtlasHistory, snapshotFromData } from "./history";
+import { SyncCancelledError } from "./live-sync";
 import { SAMPLE_DATA } from "./model";
 import { AtlasProvider, useAtlas } from "./store";
 
@@ -16,6 +17,7 @@ const backend = vi.hoisted(() => ({
   loadFromDb: vi.fn(),
   loadHistoryFromDb: vi.fn(),
   loadHistoricalSnapshotFromDb: vi.fn(),
+  loadWorkspaceSyncStatuses: vi.fn(),
   persistComment: vi.fn(),
   runFabricSync: vi.fn(),
 }));
@@ -39,6 +41,13 @@ const governanceExceptionBackend = vi.hoisted(() => ({
   saveGovernanceException: vi.fn(),
   deleteGovernanceException: vi.fn(),
 }));
+const workspaceScopeBackend = vi.hoisted(() => ({
+  loadWorkspaceScopes: vi.fn(),
+}));
+const connectionSyncBackend = vi.hoisted(() => ({
+  syncTenantConnections: vi.fn(),
+  connectionErrorText: (error: unknown) => (error instanceof Error ? error.message : String(error)),
+}));
 const currentUser = {
   id: "user-1",
   name: "admin@example.com",
@@ -50,6 +59,8 @@ vi.mock("./saved-views", () => savedViewBackend);
 vi.mock("./finding-acks", () => findingAckBackend);
 vi.mock("./governance-policy", () => governancePolicyBackend);
 vi.mock("./governance-exceptions", () => governanceExceptionBackend);
+vi.mock("./workspace-scope", () => workspaceScopeBackend);
+vi.mock("./connection-sync", () => connectionSyncBackend);
 
 function Harness() {
   const atlas = useAtlas();
@@ -58,11 +69,60 @@ function Harness() {
       <button type="button" onClick={() => void atlas.sync()}>
         Sync
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          void atlas.syncWorkspaces([
+            ATLAS_CONFIG.workspaceId,
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          ])
+        }
+      >
+        Sync both
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void atlas.syncWorkspaces([
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          ])
+        }
+      >
+        Sync second
+      </button>
+      <span data-testid="queue">
+        {atlas.syncQueue
+          .map((entry) => `${entry.workspaceId.slice(0, 8)}:${entry.status}`)
+          .join(",")}
+      </span>
+      <span data-testid="queue-error">
+        {atlas.syncQueue.find((entry) => entry.error)?.error ?? ""}
+      </span>
+      <span data-testid="sync-workspace">{atlas.syncWorkspaceId ?? ""}</span>
+      <span data-testid="sync-error">{atlas.syncError ?? ""}</span>
+      <span data-testid="hydration-error">{atlas.hydrationError ?? ""}</span>
+      <span data-testid="sync-run-ids">
+        {atlas.data.syncRuns.map((run) => run.id).join(",")}
+      </span>
+      <button type="button" onClick={atlas.retryHydration}>
+        Retry hydration
+      </button>
       <button type="button" onClick={atlas.cancelSync}>
         Cancel sync
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          atlas.selectWorkspace("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        }
+      >
+        Switch workspace
+      </button>
       <button type="button" onClick={() => void atlas.addComment("New note")}>
         Add comment
+      </button>
+      <button type="button" onClick={() => void atlas.reloadWorkspaceScopes()}>
+        Reload scopes
       </button>
       <button
         type="button"
@@ -119,6 +179,15 @@ function Harness() {
       >
         Save governance exception
       </button>
+      <button type="button" onClick={() => void atlas.connectionInventory.collect()}>
+        Collect connections
+      </button>
+      <span data-testid="can-collect">{String(atlas.connectionInventory.canCollect)}</span>
+      <span data-testid="connection-issue">
+        {atlas.connectionInventory.issue
+          ? `${atlas.connectionInventory.issue.code}:${String(atlas.connectionInventory.issue.delegated)}`
+          : ""}
+      </span>
       <span data-testid="hydrating">{String(atlas.hydrating)}</span>
       <span data-testid="history-loading">{String(atlas.historyLoading)}</span>
       <span data-testid="history-count">{atlas.history.snapshots.length}</span>
@@ -161,6 +230,19 @@ function Harness() {
         {atlas.data.comments.at(-1)?.authorName ?? ""}
       </span>
       <span data-testid="workspace-name">{atlas.data.workspace.displayName}</span>
+      <span data-testid="active-workspace">{atlas.activeWorkspaceId}</span>
+      <span data-testid="workspace-scope-count">
+        {atlas.workspaceScopes.length}
+      </span>
+      <span data-testid="workspace-statuses">
+        {Object.entries(atlas.workspaceSyncStatuses)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(
+            ([id, status]) =>
+              `${id.slice(0, 8)}:${status.lastRunStatus ?? "none"}:${status.snapshotAt ?? "none"}`,
+          )
+          .join("|")}
+      </span>
       <span data-testid="requires-sync">
         {String(atlas.requiresDeploymentSync)}
       </span>
@@ -177,10 +259,24 @@ describe("AtlasProvider synchronization", () => {
     ATLAS_CONFIG.syncAdminEmail = currentUser.email;
     ATLAS_CONFIG.syncAdminSubject = currentUser.id;
     ATLAS_CONFIG.previousSyncWriters = [];
+    ATLAS_CONFIG.workspaceId = "11111111-1111-4111-8111-111111111111";
+    ATLAS_CONFIG.workspaceName = "Primary workspace";
+    workspaceScopeBackend.loadWorkspaceScopes.mockReset().mockResolvedValue([
+      {
+        id: ATLAS_CONFIG.workspaceId,
+        displayName: ATLAS_CONFIG.workspaceName,
+        workspaceType: "Workspace",
+        persisted: false,
+      },
+    ]);
+    connectionSyncBackend.syncTenantConnections
+      .mockReset()
+      .mockResolvedValue({ status: "skipped", reason: "not-deployed" });
     backend.loadFromDb.mockReset();
     backend.loadCommentsFromDb.mockReset().mockResolvedValue([]);
     backend.loadHistoryFromDb.mockReset();
     backend.loadHistoricalSnapshotFromDb.mockReset();
+    backend.loadWorkspaceSyncStatuses.mockReset().mockResolvedValue({});
     backend.persistComment.mockReset();
     backend.runFabricSync.mockReset();
     backend.loadFromDb.mockResolvedValue(null);
@@ -303,6 +399,49 @@ describe("AtlasProvider synchronization", () => {
     expect(screen.getByTestId("stage")).toHaveTextContent("Workspace is ready");
   });
 
+  it("keeps the ten latest persisted runs after a successful synchronization", async () => {
+    const hydrated = structuredClone(SAMPLE_DATA);
+    hydrated.syncRuns = Array.from({ length: 10 }, (_, index) => ({
+      id: `old-${index}`,
+      startedAt: new Date(
+        Date.parse("2026-10-01T10:00:00.000Z") - index * 60_000,
+      ).toISOString(),
+      finishedAt: new Date(
+        Date.parse("2026-10-01T10:00:30.000Z") - index * 60_000,
+      ).toISOString(),
+      status: "completed" as const,
+      itemsSynced: hydrated.items.length,
+    }));
+    const fresh = structuredClone(SAMPLE_DATA);
+    fresh.syncRuns = [{
+      id: "current",
+      startedAt: "2026-10-05T12:00:00.000Z",
+      finishedAt: "2026-10-05T12:04:00.000Z",
+      status: "completed",
+      itemsSynced: fresh.items.length,
+    }];
+    backend.loadFromDb.mockResolvedValue(hydrated);
+    backend.runFabricSync.mockResolvedValue(fresh);
+
+    render(
+      <AtlasProvider isPreview={false} currentUser={currentUser}>
+        <Harness />
+      </AtlasProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("hydrating")).toHaveTextContent("false"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("syncing")).toHaveTextContent("false"),
+    );
+    expect(screen.getByTestId("sync-run-ids")).toHaveTextContent(
+      "current,old-0,old-1,old-2,old-3,old-4,old-5,old-6,old-7,old-8",
+    );
+  });
+
   it("warns before a refresh while resumable synchronization is active", async () => {
     let finishSync: ((value: typeof SAMPLE_DATA) => void) | undefined;
     backend.runFabricSync.mockImplementation(
@@ -349,6 +488,7 @@ describe("AtlasProvider synchronization", () => {
 
   it("cancels an active synchronization through its abort signal", async () => {
     let aborted = false;
+    let rejectSync: ((error: Error) => void) | undefined;
     backend.runFabricSync.mockImplementation(
       async (
         _isPreview: boolean,
@@ -357,11 +497,11 @@ describe("AtlasProvider synchronization", () => {
         signal: AbortSignal,
       ) =>
         new Promise((_resolve, reject) => {
+          rejectSync = reject;
           signal.addEventListener(
             "abort",
             () => {
               aborted = true;
-              reject(new Error("Synchronization cancelled."));
             },
             { once: true },
           );
@@ -383,11 +523,407 @@ describe("AtlasProvider synchronization", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel sync" }));
 
+    expect(screen.getByTestId("stage")).toHaveTextContent(
+      "Cancelling synchronization",
+    );
+    expect(screen.getByTestId("syncing")).toHaveTextContent("true");
+    await act(async () => {
+      rejectSync?.(new SyncCancelledError("Synchronization cancelled."));
+    });
     await waitFor(() =>
       expect(screen.getByTestId("syncing")).toHaveTextContent("false"),
     );
     expect(aborted).toBe(true);
-    expect(screen.getByTestId("stage")).toHaveTextContent("Sync failed");
+    expect(screen.getByTestId("stage")).toHaveTextContent("Ready to sync");
+  });
+
+  it("keeps a published result when cancellation arrives after persistence", async () => {
+    let resolveSync: ((value: typeof SAMPLE_DATA) => void) | undefined;
+    backend.runFabricSync.mockImplementation(
+      async () =>
+        new Promise<typeof SAMPLE_DATA>((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+
+    render(
+      <AtlasProvider isPreview={false} currentUser={currentUser}>
+        <Harness />
+      </AtlasProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("hydrating")).toHaveTextContent("false"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sync" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("syncing")).toHaveTextContent("true"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel sync" }));
+    await act(async () => {
+      resolveSync?.(structuredClone(SAMPLE_DATA));
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("syncing")).toHaveTextContent("false"),
+    );
+    expect(screen.getByTestId("has-data")).toHaveTextContent("true");
+    expect(screen.getByTestId("stage")).toHaveTextContent(
+      "Workspace is ready",
+    );
+  });
+
+  it("exposes hydration failures and retries without presenting first sync", async () => {
+    backend.loadFromDb
+      .mockRejectedValueOnce(new Error("Data API unavailable"))
+      .mockResolvedValueOnce(structuredClone(SAMPLE_DATA));
+
+    render(
+      <AtlasProvider isPreview={false} currentUser={currentUser}>
+        <Harness />
+      </AtlasProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("hydration-error")).toHaveTextContent(
+        "Data API unavailable",
+      ),
+    );
+    expect(screen.getByTestId("has-data")).toHaveTextContent("false");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry hydration" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("has-data")).toHaveTextContent("true"),
+    );
+    expect(screen.getByTestId("hydration-error")).toHaveTextContent("");
+    expect(backend.loadFromDb).toHaveBeenCalledTimes(2);
+  });
+
+  describe("multi-workspace queue", () => {
+    const SECOND = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    beforeEach(() => {
+      workspaceScopeBackend.loadWorkspaceScopes.mockReset().mockResolvedValue([
+        {
+          id: ATLAS_CONFIG.workspaceId,
+          displayName: ATLAS_CONFIG.workspaceName,
+          workspaceType: "Workspace",
+          persisted: true,
+          selectedAt: "2026-10-01T08:00:00.000Z",
+        },
+        {
+          id: SECOND,
+          displayName: "Second workspace",
+          workspaceType: "Workspace",
+          persisted: true,
+          selectedAt: "2026-10-01T08:00:00.000Z",
+        },
+      ]);
+    });
+
+    async function renderReady() {
+      render(
+        <AtlasProvider isPreview={false} currentUser={currentUser}>
+          <Harness />
+        </AtlasProvider>,
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("workspace-scope-count")).toHaveTextContent("2"),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("hydrating")).toHaveTextContent("false"),
+      );
+    }
+
+    it("collects tenant connections once per batch before the workspaces", async () => {
+      const order: string[] = [];
+      connectionSyncBackend.syncTenantConnections.mockImplementation(async () => {
+        order.push("tenant");
+        return { status: "skipped", reason: "not-deployed" };
+      });
+      backend.runFabricSync.mockImplementation(
+        async (_isPreview: boolean, _user: unknown, _report: unknown, _signal: AbortSignal, target: string) => {
+          order.push(target);
+          const data = structuredClone(SAMPLE_DATA);
+          data.workspace.fabricId = target;
+          return data;
+        },
+      );
+      await renderReady();
+
+      fireEvent.click(screen.getByRole("button", { name: "Sync both" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("queue")).toHaveTextContent(
+          "11111111:completed,aaaaaaaa:completed",
+        ),
+      );
+      expect(connectionSyncBackend.syncTenantConnections).toHaveBeenCalledTimes(1);
+      expect(connectionSyncBackend.syncTenantConnections.mock.calls[0][0]).toBe(currentUser);
+      expect(order).toEqual(["tenant", ATLAS_CONFIG.workspaceId, SECOND]);
+    });
+
+    it("collects the connection inventory alone and keeps why it stored nothing", async () => {
+      connectionSyncBackend.syncTenantConnections.mockResolvedValue({
+        status: "skipped",
+        reason: "unsupported",
+        code: "authorization-failed",
+        delegated: false,
+      });
+      await renderReady();
+      expect(screen.getByTestId("can-collect")).toHaveTextContent("true");
+
+      fireEvent.click(screen.getByRole("button", { name: "Collect connections" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("connection-issue")).toHaveTextContent("authorization-failed:false"),
+      );
+      expect(connectionSyncBackend.syncTenantConnections).toHaveBeenCalledTimes(1);
+      expect(connectionSyncBackend.syncTenantConnections.mock.calls[0][0]).toBe(currentUser);
+      expect(backend.runFabricSync).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem("atlas.connections.lastIssue.v1") ?? "{}")).toMatchObject({
+        reason: "unsupported",
+        code: "authorization-failed",
+        delegated: false,
+      });
+    });
+
+    it("keeps synchronizing workspaces when the tenant connection stage throws", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      connectionSyncBackend.syncTenantConnections.mockRejectedValue(new Error("tenant boom"));
+      backend.runFabricSync.mockResolvedValue(structuredClone(SAMPLE_DATA));
+      await renderReady();
+
+      fireEvent.click(screen.getByRole("button", { name: "Sync" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("has-data")).toHaveTextContent("true"),
+      );
+      expect(backend.runFabricSync).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("sync-error")).toHaveTextContent("");
+      expect(warn).toHaveBeenCalledWith("[atlas] tenant connection stage failed", { type: "Error" });
+      warn.mockRestore();
+    });
+
+    it("runs selected workspaces one at a time and keeps going after a failure", async () => {
+      const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+      let active = 0;
+      let maxActive = 0;
+      backend.runFabricSync.mockImplementation(
+        (_isPreview: boolean, _user: unknown, _report: unknown, _signal: AbortSignal, target: string) =>
+          new Promise((resolve, reject) => {
+            active += 1;
+            maxActive = Math.max(maxActive, active);
+            pending.set(target, {
+              resolve: (value) => {
+                active -= 1;
+                resolve(value);
+              },
+              reject: (error) => {
+                active -= 1;
+                reject(error);
+              },
+            });
+          }),
+      );
+      await renderReady();
+
+      fireEvent.click(screen.getByRole("button", { name: "Sync both" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("queue")).toHaveTextContent(
+          "11111111:running,aaaaaaaa:queued",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Sync both" }));
+      expect(backend.runFabricSync).toHaveBeenCalledTimes(1);
+      expect(backend.runFabricSync.mock.calls[0][4]).toBe(ATLAS_CONFIG.workspaceId);
+
+      const primary = structuredClone(SAMPLE_DATA);
+      primary.workspace.fabricId = ATLAS_CONFIG.workspaceId;
+      await act(async () => {
+        pending.get(ATLAS_CONFIG.workspaceId)?.resolve(primary);
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("queue")).toHaveTextContent(
+          "11111111:completed,aaaaaaaa:running",
+        ),
+      );
+      expect(screen.getByTestId("sync-workspace")).toHaveTextContent(SECOND);
+      expect(screen.getByTestId("has-data")).toHaveTextContent("true");
+      expect(backend.runFabricSync.mock.calls[1][4]).toBe(SECOND);
+
+      await act(async () => {
+        pending.get(SECOND)?.reject(new Error("Fabric returned HTTP 403."));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("syncing")).toHaveTextContent("false"),
+      );
+      expect(screen.getByTestId("queue")).toHaveTextContent(
+        "11111111:completed,aaaaaaaa:failed",
+      );
+      expect(screen.getByTestId("queue-error")).toHaveTextContent(
+        "Fabric returned HTTP 403.",
+      );
+      expect(screen.getByTestId("sync-error")).toHaveTextContent("");
+      expect(screen.getByTestId("active-workspace")).toHaveTextContent(
+        ATLAS_CONFIG.workspaceId,
+      );
+      expect(screen.getByTestId("item-count")).toHaveTextContent(
+        String(SAMPLE_DATA.items.length),
+      );
+      expect(maxActive).toBe(1);
+    });
+
+    it("cancels the running workspace and every queued workspace", async () => {
+      let rejectRun: ((error: Error) => void) | undefined;
+      backend.runFabricSync.mockImplementation(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectRun = reject;
+          }),
+      );
+      await renderReady();
+
+      fireEvent.click(screen.getByRole("button", { name: "Sync both" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("syncing")).toHaveTextContent("true"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Cancel sync" }));
+      await act(async () => {
+        rejectRun?.(new SyncCancelledError("Synchronization cancelled."));
+      });
+
+      await waitFor(() =>
+        expect(screen.getByTestId("syncing")).toHaveTextContent("false"),
+      );
+      expect(screen.getByTestId("queue")).toHaveTextContent(
+        "11111111:cancelled,aaaaaaaa:cancelled",
+      );
+      expect(backend.runFabricSync).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("stage")).toHaveTextContent("Ready to sync");
+    });
+
+    it("keeps persisted status through a non-active sync, workspace switch and later batch", async () => {
+      const primarySnapshotAt = "2026-10-01T08:00:00.000Z";
+      const previousSecondSnapshotAt = "2026-10-01T09:00:00.000Z";
+      const firstSecondSnapshotAt = "2026-10-02T09:00:00.000Z";
+      const laterSecondSnapshotAt = "2026-10-03T09:00:00.000Z";
+      const persisted = {
+        [ATLAS_CONFIG.workspaceId]: {
+          snapshotId: "11111111-2222-4333-8444-555555555555",
+          snapshotAt: primarySnapshotAt,
+          lastRunStatus: "completed" as const,
+          lastRunStartedAt: "2026-10-01T07:58:00.000Z",
+          lastRunFinishedAt: primarySnapshotAt,
+        },
+        [SECOND]: {
+          snapshotId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          snapshotAt: previousSecondSnapshotAt,
+          lastRunStatus: "completed" as const,
+          lastRunStartedAt: "2026-10-01T08:58:00.000Z",
+          lastRunFinishedAt: previousSecondSnapshotAt,
+        },
+      };
+      backend.loadWorkspaceSyncStatuses.mockImplementation(
+        async (_isPreview: boolean, workspaceIds: readonly string[]) =>
+          Object.fromEntries(
+            workspaceIds
+              .filter((workspaceId) => workspaceId in persisted)
+              .map((workspaceId) => [
+                workspaceId,
+                structuredClone(
+                  persisted[workspaceId as keyof typeof persisted],
+                ),
+              ]),
+          ),
+      );
+
+      let runCount = 0;
+      let finishLaterRun: (() => void) | undefined;
+      backend.runFabricSync.mockImplementation(
+        async (
+          _isPreview: boolean,
+          _user: unknown,
+          _report: unknown,
+          _signal: AbortSignal,
+          targetWorkspaceId: string,
+        ) => {
+          expect(targetWorkspaceId).toBe(SECOND);
+          runCount += 1;
+          if (runCount === 2) {
+            await new Promise<void>((resolve) => {
+              finishLaterRun = resolve;
+            });
+          }
+          const snapshotAt =
+            runCount === 1 ? firstSecondSnapshotAt : laterSecondSnapshotAt;
+          const fresh = structuredClone(SAMPLE_DATA);
+          fresh.workspace.fabricId = SECOND;
+          fresh.workspace.snapshotId =
+            runCount === 1
+              ? "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+              : "cccccccc-dddd-4eee-8fff-aaaaaaaaaaaa";
+          fresh.workspace.syncedAt = snapshotAt;
+          persisted[SECOND] = {
+            snapshotId: fresh.workspace.snapshotId,
+            snapshotAt,
+            lastRunStatus: "completed",
+            lastRunStartedAt: snapshotAt,
+            lastRunFinishedAt: snapshotAt,
+          };
+          return fresh;
+        },
+      );
+      await renderReady();
+      await waitFor(() =>
+        expect(screen.getByTestId("workspace-statuses")).toHaveTextContent(
+          `11111111:completed:${primarySnapshotAt}|aaaaaaaa:completed:${previousSecondSnapshotAt}`,
+        ),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Sync second" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("workspace-statuses")).toHaveTextContent(
+          `11111111:completed:${primarySnapshotAt}|aaaaaaaa:completed:${firstSecondSnapshotAt}`,
+        ),
+      );
+      expect(screen.getByTestId("active-workspace")).toHaveTextContent(
+        ATLAS_CONFIG.workspaceId,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Switch workspace" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("active-workspace")).toHaveTextContent(SECOND),
+      );
+      expect(screen.getByTestId("workspace-statuses")).toHaveTextContent(
+        `11111111:completed:${primarySnapshotAt}|aaaaaaaa:completed:${firstSecondSnapshotAt}`,
+      );
+
+      backend.loadWorkspaceSyncStatuses.mockResolvedValueOnce({
+        [ATLAS_CONFIG.workspaceId]: structuredClone(
+          persisted[ATLAS_CONFIG.workspaceId],
+        ),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Reload scopes" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("workspace-statuses")).toHaveTextContent(
+          `11111111:completed:${primarySnapshotAt}|aaaaaaaa:completed:${firstSecondSnapshotAt}`,
+        ),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Sync" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("workspace-statuses")).toHaveTextContent(
+          `11111111:completed:${primarySnapshotAt}|aaaaaaaa:running:${firstSecondSnapshotAt}`,
+        ),
+      );
+      await act(async () => {
+        finishLaterRun?.();
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("workspace-statuses")).toHaveTextContent(
+          `11111111:completed:${primarySnapshotAt}|aaaaaaaa:completed:${laterSecondSnapshotAt}`,
+        ),
+      );
+    });
   });
 
   it("uses the authenticated email as the persisted comment identity", async () => {
@@ -420,6 +956,7 @@ describe("AtlasProvider synchronization", () => {
         authorName: principal.email,
         authorEmail: principal.email,
       }),
+      SAMPLE_DATA.workspace.fabricId,
     );
   });
 
@@ -445,6 +982,71 @@ describe("AtlasProvider synchronization", () => {
       expect(screen.getByTestId("comments-error")).toHaveTextContent(
         "notes unavailable",
       ),
+    );
+  });
+
+  it("hydrates only the selected shared workspace", async () => {
+    const secondaryId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    workspaceScopeBackend.loadWorkspaceScopes.mockResolvedValue([
+      {
+        id: ATLAS_CONFIG.workspaceId,
+        displayName: "Primary workspace",
+        workspaceType: "Workspace",
+        persisted: true,
+      },
+      {
+        id: secondaryId,
+        displayName: "Secondary workspace",
+        workspaceType: "Workspace",
+        persisted: true,
+      },
+    ]);
+    const primary = structuredClone(SAMPLE_DATA);
+    primary.workspace.fabricId = ATLAS_CONFIG.workspaceId;
+    primary.workspace.displayName = "Primary workspace";
+    const secondary = structuredClone(SAMPLE_DATA);
+    secondary.workspace.fabricId = secondaryId;
+    secondary.workspace.displayName = "Secondary workspace";
+    secondary.items = [];
+    backend.loadFromDb.mockImplementation(
+      async (_isPreview: boolean, targetWorkspaceId: string) =>
+        targetWorkspaceId === secondaryId ? secondary : primary,
+    );
+
+    render(
+      <AtlasProvider isPreview={false} currentUser={currentUser}>
+        <Harness />
+      </AtlasProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("workspace-name")).toHaveTextContent(
+        "Primary workspace",
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Switch workspace" }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("active-workspace")).toHaveTextContent(
+        secondaryId,
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("workspace-name")).toHaveTextContent(
+        "Secondary workspace",
+      ),
+    );
+    expect(backend.loadFromDb).toHaveBeenCalledWith(false, secondaryId);
+    expect(backend.loadCommentsFromDb).toHaveBeenCalledWith(
+      false,
+      secondaryId,
+    );
+    expect(savedViewBackend.loadSavedViews).toHaveBeenCalledWith(
+      false,
+      secondaryId,
+      currentUser.id,
     );
   });
 
@@ -910,6 +1512,7 @@ describe("AtlasProvider synchronization", () => {
       expect(backend.loadHistoricalSnapshotFromDb).toHaveBeenCalledWith(
         false,
         "older-snapshot",
+        ATLAS_CONFIG.workspaceId,
       ),
     );
     await waitFor(() =>

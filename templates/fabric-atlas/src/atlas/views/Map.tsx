@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -16,6 +17,8 @@ import {
   FileDown,
   GitBranch,
   Maximize2,
+  Database,
+  Plus,
   RotateCcw,
   Search,
   Table2,
@@ -25,8 +28,46 @@ import {
 } from "lucide-react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { ImpactReportDialog } from "../components/ImpactReportDialog";
+import { ItemRelationsEvidenceStatus } from "../components/ItemRelationsEvidenceStatus";
+import { LineageChangesPanel } from "../components/LineageChangesPanel";
+import { LineageEvidencePanel } from "../components/LineageEvidencePanel";
+import {
+  LineageSourceLegend,
+  PREVIEW_CONTROL_DASH,
+  PREVIEW_DATA_DASH,
+} from "../components/LineageSourceLegend";
 import { MetadataObjectImpactDialog } from "../components/MetadataObjectImpactDialog";
+import { ObjectLineageCanvas } from "../components/ObjectLineageCanvas";
+import { PreviewApiNotice } from "../components/PreviewApiNotice";
+import { RelationshipEvidencePane } from "../components/RelationshipEvidencePane";
 import { ResizableInspector } from "../components/ResizableInspector";
+import { SemanticXRayPanel } from "../components/SemanticXRayPanel";
+import { ToggleSwitch } from "../components/ToggleSwitch";
+import { PageHeader } from "../components/PageHeader";
+import { isFeatureEnabled } from "../feature-flags";
+import {
+  ITEM_RELATIONS_FEATURE_ID,
+  itemRelationsNodeKey,
+  type ItemRelationFlow,
+} from "../item-relations-evidence";
+import {
+  loadNoPersistedItemRelationsEvidence,
+  loadPersistedItemRelationsEvidence,
+  useItemRelationsEvidence,
+  type ItemRelationsEvidenceLoader,
+} from "../item-relations-evidence-source";
+import {
+  buildLineageEvidence,
+  buildPreviewOverlay,
+  layoutPreviewGraph,
+  isDrawnPreviewEdge,
+  type RelationshipEvidence,
+} from "../lineage-evidence";
+import {
+  previewRelationFamily,
+  snapshotRelationFamily,
+  type RelationFamily,
+} from "../lineage-relation-family";
 import {
   metadataObjectKindLabel,
   verifiedMetadataEdgesForItem,
@@ -42,6 +83,7 @@ import {
   type ObjectGraphNode as ObjectNode,
 } from "../metadata-object-graph";
 import { useDisplayPreference } from "../display-preferences";
+import { derivedFromSnapshot } from "../derived";
 import {
   buildAccessReviewRows,
   selectAccessByItem,
@@ -50,7 +92,21 @@ import {
   MAP_INSPECTOR_DEFAULT_WIDTH,
   isMapInspectorWidth,
 } from "../map-inspector";
+import { DEFAULT_MAP_ZOOM, stepMapZoom } from "../map-zoom";
+import { LINEAGE_ARROW_TIP, lineageCurve } from "../map-geometry";
 import { useAtlas } from "../store";
+import { OpenLineageExportDialog } from "../components/OpenLineageExportDialog";
+import { useExternalLineage } from "../external-lineage-store";
+import { buildExternalOverlay, EMPTY_EXTERNAL_OVERLAY, externalDatasetsIn, externalItemImpact } from "../map-external";
+import { mergeLineageEdges } from "../external-lineage";
+import {
+  ExternalBadges,
+  ExternalEdges,
+  ExternalLane,
+  ExternalMapInspector,
+  ExternalNodes,
+  type ExternalSelection,
+} from "./MapExternal";
 import {
   Avatar,
   Card,
@@ -67,6 +123,7 @@ import {
   schemaFor,
   relativeTime,
   type AtlasData,
+  type Edge,
   type Health,
   type Item,
   type ModelTableSchema,
@@ -83,6 +140,7 @@ import {
   type LineageIndex,
   type SchemaObjectRef,
 } from "../lineage";
+import { xrayObjectKey } from "../semantic-xray";
 
 const NODE_W = 220;
 const NODE_H = 76;
@@ -93,9 +151,63 @@ const NODE_ROW_GAP = 100;
 const OBJECT_ROW_GAP = 100;
 const UP = "var(--color-lineage-upstream)";
 const DOWN = "var(--color-lineage-downstream)";
+const PREVIEW = "var(--color-lineage-upstream)";
+const PREVIEW_PARAM = "item-relations";
+const PREVIEW_LANE_TOP = 46;
+
+function previewEdgeStyle(flow: ItemRelationFlow): {
+  color: string;
+  dash?: string;
+} {
+  switch (flow) {
+    case "data":
+      return { color: DOWN, dash: PREVIEW_DATA_DASH };
+    case "control":
+      return { color: PREVIEW, dash: PREVIEW_CONTROL_DASH };
+    case "lifecycle":
+      return {
+        color: "var(--color-status-warning)",
+        dash: PREVIEW_CONTROL_DASH,
+      };
+    case "association":
+      return {
+        color: "var(--color-lineage-neutral)",
+        dash: PREVIEW_DATA_DASH,
+      };
+    default:
+      return {
+        color: "var(--color-muted-foreground)",
+        dash: PREVIEW_DATA_DASH,
+      };
+  }
+}
 
 type Mode = "items" | "objects";
 type InspectorTab = "summary" | "schema" | "access" | "runs";
+type LineageView = "graph" | "evidence" | "changes" | "xray";
+
+const LINEAGE_VIEWS: Array<{ id: LineageView; label: string }> = [
+  { id: "graph", label: "Graph" },
+  { id: "evidence", label: "Evidence" },
+  { id: "changes", label: "Changes" },
+  { id: "xray", label: "X-Ray" },
+];
+
+const COMPOSITE_KEY =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_EXPANSIONS = 20;
+
+function initialExpandedKeys(): string[] {
+  return [
+    ...new Set(
+      new URL(window.location.href).searchParams
+        .get("expand")
+        ?.split(",")
+        .map((key) => key.trim().toLowerCase())
+        .filter((key) => COMPOSITE_KEY.test(key)) ?? [],
+    ),
+  ].slice(0, MAX_EXPANSIONS);
+}
 
 interface Point {
   x: number;
@@ -168,6 +280,22 @@ function initialMode(): Mode {
   return searchParam("lineage") === "objects" ? "objects" : "items";
 }
 
+function hashTab(): string {
+  return window.location.hash.replace(/^#/, "").split("?")[0];
+}
+
+function initialLineageView(): LineageView {
+  const requested = searchParam("view");
+  return requested === "evidence" || requested === "changes" || requested === "xray"
+    ? requested
+    : "graph";
+}
+
+// Legacy `#map-beta` links open the single map with Preview evidence enabled.
+function initialPreview(): boolean {
+  return searchParam("preview") === PREVIEW_PARAM || hashTab() === "map-beta";
+}
+
 function initialInspectorTab(): InspectorTab {
   const requested = searchParam("inspector") as InspectorTab;
   return ["summary", "schema", "access", "runs"].includes(requested)
@@ -176,7 +304,7 @@ function initialInspectorTab(): InspectorTab {
 }
 
 function initialSelected(items: Item[], index: LineageIndex): string {
-  const requested = searchParam("item");
+  const requested = searchParam("item") || searchParam("xray.model");
   if (items.some((item) => item.fabricId === requested)) return requested;
   const candidates = items.filter((item) => item.itemType === "SemanticModel");
   const ranked = (candidates.length > 0 ? candidates : items)
@@ -193,15 +321,6 @@ function initialSelected(items: Item[], index: LineageIndex): string {
         a.item.displayName.localeCompare(b.item.displayName),
     );
   return ranked[0]?.item.fabricId ?? "";
-}
-
-function curve(source: Point, target: Point, width = NODE_W, height = NODE_H): string {
-  const x1 = source.x + width;
-  const y1 = source.y + height / 2;
-  const x2 = target.x;
-  const y2 = target.y + height / 2;
-  const bend = Math.max(42, Math.abs(x2 - x1) * 0.32);
-  return `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`;
 }
 
 function matchesItemFilters(
@@ -235,17 +354,102 @@ function objectGraph(
   selected: Item | undefined,
   selectedSchema: ModelTableSchema[],
   upstream: Item[],
+  downstream: Item[],
   itemById: Map<string, Item>,
   lineageIndex: LineageIndex,
   tableName: string,
 ): ObjectGraph {
-  if (!selected || selectedSchema.length === 0) {
+  if (!selected) {
     return {
       nodes: [],
       edges: [],
       width: 1080,
       height: 520,
       stageLabels: ["Source objects", "Model tables", "Fields", "Consumers"],
+      verifiedMetadata: false,
+      truncated: false,
+    };
+  }
+  if (selectedSchema.length === 0) {
+    if (selected.itemType !== "Notebook") {
+      return {
+        nodes: [],
+        edges: [],
+        width: 1080,
+        height: 520,
+        stageLabels: ["Source objects", "Model tables", "Fields", "Consumers"],
+        verifiedMetadata: false,
+        truncated: false,
+      };
+    }
+    const maxRows = Math.max(1, upstream.length, downstream.length);
+    const ownerY = 72 + Math.floor((maxRows - 1) / 2) * OBJECT_ROW_GAP;
+    const owner: ObjectNode = {
+      id: `owner:${selected.fabricId}`,
+      label: selected.displayName,
+      subtitle: typeMeta(selected.itemType).label,
+      code: typeMeta(selected.itemType).code,
+      color: typeMeta(selected.itemType).color,
+      itemId: selected.fabricId,
+      kind: "owner",
+      x: 382,
+      y: ownerY,
+    };
+    const sourceNodes = upstream.map(
+      (item, index): ObjectNode => ({
+        id: `source-item:${item.fabricId}`,
+        label: item.displayName,
+        subtitle: typeMeta(item.itemType).label,
+        code: typeMeta(item.itemType).code,
+        color: typeMeta(item.itemType).color,
+        itemId: item.fabricId,
+        kind: "source",
+        x: 24,
+        y: 72 + index * OBJECT_ROW_GAP,
+      }),
+    );
+    const consumerNodes = downstream.map(
+      (item, index): ObjectNode => ({
+        id: `consumer-item:${item.fabricId}`,
+        label: item.displayName,
+        subtitle: typeMeta(item.itemType).label,
+        code: typeMeta(item.itemType).code,
+        color: typeMeta(item.itemType).color,
+        itemId: item.fabricId,
+        kind: "consumer",
+        x: 740,
+        y: 72 + index * OBJECT_ROW_GAP,
+      }),
+    );
+    return {
+      nodes: [...sourceNodes, owner, ...consumerNodes],
+      edges: [
+        ...sourceNodes.map((node) => ({
+          source: node.id,
+          target: owner.id,
+          relation:
+            lineageIndex.incoming
+              .get(selected.fabricId)
+              ?.find((entry) => entry.edge.source === node.itemId)
+              ?.edge.relation ?? "depends on",
+        })),
+        ...consumerNodes.map((node) => ({
+          source: owner.id,
+          target: node.id,
+          relation:
+            lineageIndex.outgoing
+              .get(selected.fabricId)
+              ?.find((entry) => entry.edge.target === node.itemId)
+              ?.edge.relation ?? "depends on",
+        })),
+      ],
+      width: 1080,
+      height: Math.max(520, 148 + maxRows * OBJECT_ROW_GAP),
+      stageLabels: [
+        "Upstream items",
+        "Selected notebook",
+        "Downstream items",
+      ],
       verifiedMetadata: false,
       truncated: false,
     };
@@ -422,8 +626,19 @@ function InspectorTabButton({
   );
 }
 
-export function MapView() {
-  const { data, currentUser } = useAtlas();
+export function MapView({
+  itemRelationsEnabled = isFeatureEnabled(ITEM_RELATIONS_FEATURE_ID),
+  loadItemRelationsEvidence,
+}: {
+  itemRelationsEnabled?: boolean;
+  loadItemRelationsEvidence?: ItemRelationsEvidenceLoader;
+} = {}) {
+  const { data, currentUser, isPreview } = useAtlas();
+  const evidenceLoader =
+    loadItemRelationsEvidence ??
+    (isPreview
+      ? loadNoPersistedItemRelationsEvidence
+      : loadPersistedItemRelationsEvidence);
   const { items, edges, comments, config, principals, jobs } = data;
   const inspectorWidth = useDisplayPreference(
     currentUser.id,
@@ -442,7 +657,7 @@ export function MapView() {
     () => initialSelected(items, lineageIndex),
     [items, lineageIndex],
   );
-  const [mode, setMode] = useState<Mode>(initialMode);
+  const [requestedMode, setMode] = useState<Mode>(initialMode);
   const [selId, setSelId] = useState(startingId);
   const [focusId, setFocusId] = useState(startingId);
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(
@@ -468,7 +683,8 @@ export function MapView() {
   const [expandedObjectItemIds, setExpandedObjectItemIds] = useState<
     Set<string>
   >(() => new Set(startingId ? [startingId] : []));
-  const [drag, setDrag] = useState<Record<string, Point>>({});
+  const [atlasDrag, setAtlasDrag] = useState<Record<string, Point>>({});
+  const [previewDrag, setPreviewDrag] = useState<Record<string, Point>>({});
   const [dragId, setDragId] = useState<string | null>(null);
   const [objectDrag, setObjectDrag] = useState<Record<string, Point>>({});
   const [objectDragId, setObjectDragId] = useState<string | null>(null);
@@ -477,9 +693,98 @@ export function MapView() {
   const [selectedObjectIds, setSelectedObjectIds] = useState<Set<string>>(
     new Set(),
   );
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState(DEFAULT_MAP_ZOOM);
   const [copied, setCopied] = useState(false);
   const [impactReportOpen, setImpactReportOpen] = useState(false);
+  const [lineageView, setLineageView] =
+    useState<LineageView>(initialLineageView);
+  const [semanticResetVersion, setSemanticResetVersion] = useState(0);
+  const [includePreview, setIncludePreview] = useState(initialPreview);
+  const [evidenceAttempt, setEvidenceAttempt] = useState(0);
+  const [relationshipId, setRelationshipId] = useState("");
+  const [expandedKeys, setExpandedKeys] = useState<string[]>(initialExpandedKeys);
+  const previewActive = itemRelationsEnabled && includePreview;
+  const { externalLineage } = useExternalLineage();
+  const [showExternal, setShowExternal] = useState(true);
+  const [externalSel, setExternalSel] = useState<ExternalSelection | null>(null);
+  const drag = previewActive ? previewDrag : atlasDrag;
+  const setDrag = previewActive ? setPreviewDrag : setAtlasDrag;
+  const mode: Mode = previewActive ? "items" : requestedMode;
+  const previewState = useItemRelationsEvidence(
+    data.workspace.fabricId,
+    previewActive,
+    evidenceLoader,
+    evidenceAttempt,
+  );
+  const previewEvidence =
+    previewState.status === "ready" ? previewState.evidence : null;
+  const evidenceModel = useMemo(
+    () =>
+      buildLineageEvidence({
+        items,
+        edges,
+        workspaceId: data.workspace.fabricId,
+        workspaceName: data.workspace.displayName,
+        evidence: previewEvidence,
+      }),
+    [
+      data.workspace.displayName,
+      data.workspace.fabricId,
+      edges,
+      items,
+      previewEvidence,
+    ],
+  );
+  const itemNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const node of evidenceModel.previewGraph?.nodes ?? []) {
+      if (node.displayName) names.set(node.id, node.displayName);
+    }
+    for (const item of items) {
+      names.set(item.fabricId.toLowerCase(), item.displayName);
+    }
+    return names;
+  }, [evidenceModel.previewGraph, items]);
+  const selectedRelationship = evidenceModel.byId.get(relationshipId);
+  const previewGraphEdges = useMemo<Edge[]>(
+    () => evidenceModel.relationships.flatMap((relationship) =>
+      relationship.preview.filter(isDrawnPreviewEdge).map(({ edge }) => {
+        const source = edge.sourceKey === relationship.source.key ? relationship.source : relationship.target;
+        const target = edge.targetKey === relationship.target.key ? relationship.target : relationship.source;
+        return {
+          source: source.inSnapshot ? source.id : source.key,
+          target: target.inSnapshot ? target.id : target.key,
+          relation: edge.relation.relationType,
+        };
+      })),
+    [evidenceModel],
+  );
+  const graphEdges = previewActive ? previewGraphEdges : edges;
+  const graphLineageIndex = useMemo(() => createLineageIndex(graphEdges), [graphEdges]);
+  const externalActive =
+    showExternal && !previewActive && mode === "items" && externalLineage.edges.length > 0;
+  // Impact crosses the link points; drawing and layout keep the Fabric-only index.
+  const impactLineageIndex = useMemo(
+    () =>
+      externalActive
+        ? createLineageIndex(mergeLineageEdges(graphEdges, externalLineage))
+        : graphLineageIndex,
+    [externalActive, externalLineage, graphEdges, graphLineageIndex],
+  );
+  const relationshipCount = useMemo(
+    () =>
+      evidenceModel.relationships.filter(
+        (relationship) =>
+          previewActive
+            ? relationship.preview.some(isDrawnPreviewEdge)
+            : relationship.authoritative.length > 0,
+      ).length,
+    [evidenceModel, previewActive],
+  );
+  const [showDataFlow, setShowDataFlow] = useState(true);
+  const [showControl, setShowControl] = useState(true);
+  const familyVisible = (family: RelationFamily) =>
+    family === "data" ? showDataFlow : showControl;
   const dragging = useRef<{
     id: string;
     ids: string[];
@@ -503,6 +808,23 @@ export function MapView() {
   const suppressItemClick = useRef(false);
   const suppressObjectClick = useRef(false);
   const mapRef = useRef<HTMLDivElement>(null);
+  const viewportRestoreFrame = useRef<number | undefined>(undefined);
+
+  const preserveMapViewport = () => {
+    const viewport = mapRef.current;
+    if (!viewport) return;
+    const scrollLeft = viewport.scrollLeft;
+    const scrollTop = viewport.scrollTop;
+    if (viewportRestoreFrame.current != null) {
+      window.cancelAnimationFrame(viewportRestoreFrame.current);
+    }
+    viewportRestoreFrame.current = window.requestAnimationFrame(() => {
+      viewportRestoreFrame.current = undefined;
+      if (mapRef.current !== viewport) return;
+      viewport.scrollLeft = scrollLeft;
+      viewport.scrollTop = scrollTop;
+    });
+  };
 
   const selected =
     itemById.get(selId) ?? (selId ? itemById.get(startingId) : undefined);
@@ -512,14 +834,28 @@ export function MapView() {
     () => schemaFor(data, activeId) ?? [],
     [activeId, data],
   );
+  const semanticObjectMode =
+    mode === "objects" &&
+    selected?.itemType === "SemanticModel" &&
+    schema.length > 0;
   const impact = useMemo(
     () =>
       getLineageImpact(
-        lineageIndex,
+        impactLineageIndex,
         activeId,
         impactMode ? Number.POSITIVE_INFINITY : 1,
       ),
-    [activeId, impactMode, lineageIndex],
+    [activeId, impactLineageIndex, impactMode],
+  );
+  const externalImpact = useMemo(
+    () =>
+      externalActive
+        ? {
+            upstream: externalDatasetsIn(impact.upstream.ids, externalLineage),
+            downstream: externalDatasetsIn(impact.downstream.ids, externalLineage),
+          }
+        : { upstream: [], downstream: [] },
+    [externalActive, externalLineage, impact],
   );
   const upstream = useMemo(
     () =>
@@ -558,32 +894,84 @@ export function MapView() {
       ),
     [items],
   );
+  const lineageItems = useMemo(() => {
+    const observed = previewActive
+      ? items.filter((item) =>
+          graphLineageIndex.incidentIds.has(item.fabricId) ||
+          evidenceModel.previewGraph?.nodes.some((node) => node.id === item.fabricId.toLowerCase() && node.queried))
+      : items;
+    return observed.length ? observed : items;
+  }, [
+    evidenceModel.previewGraph,
+    graphLineageIndex,
+    items,
+    previewActive,
+  ]);
   const visibleItems = useMemo(() => {
-    if (
+    const filtered =
       typeFilter === "all" &&
       healthFilter === "all" &&
       !query.trim()
-    ) {
-      return items;
+        ? lineageItems
+        : lineageItems.filter((item) =>
+            matchesItemFilters(item, typeFilter, healthFilter, query),
+          );
+    const contextual =
+      typeFilter === "all"
+        ? filtered
+        : (() => {
+            const visible = new Set<string>();
+            for (const item of filtered) {
+              visible.add(item.fabricId);
+              const itemImpact = getLineageImpact(
+                graphLineageIndex,
+                item.fabricId,
+                Number.POSITIVE_INFINITY,
+              );
+              itemImpact.upstream.ids.forEach((id) => visible.add(id));
+              itemImpact.downstream.ids.forEach((id) => visible.add(id));
+            }
+            return lineageItems.filter((item) => visible.has(item.fabricId));
+          })();
+    if (!impactMode || !activeId) {
+      return contextual;
     }
-    return items.filter((item) =>
-      matchesItemFilters(item, typeFilter, healthFilter, query),
-    );
-  }, [healthFilter, items, query, typeFilter]);
+    return contextual.filter((item) => connected.has(item.fabricId));
+  }, [
+    activeId,
+    connected,
+    graphLineageIndex,
+    healthFilter,
+    impactMode,
+    lineageItems,
+    query,
+    typeFilter,
+  ]);
   const visibleIds = useMemo(
     () => new Set(visibleItems.map((item) => item.fabricId)),
     [visibleItems],
   );
   const visibleEdges = useMemo(
     () =>
-      edges.filter(
+      graphEdges.filter(
         (edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target),
       ),
-    [edges, visibleIds],
+    [graphEdges, visibleIds],
   );
-  const layout = useMemo(
+  const layoutIds = useMemo(
+    () => new Set(lineageItems.map((item) => item.fabricId)),
+    [lineageItems],
+  );
+  const layoutEdges = useMemo(
     () =>
-      buildStagedLayout(visibleItems, visibleEdges, {
+      graphEdges.filter(
+        (edge) => layoutIds.has(edge.source) && layoutIds.has(edge.target),
+      ),
+    [graphEdges, layoutIds],
+  );
+  const atlasLayout = useMemo(
+    () =>
+      buildStagedLayout(lineageItems, layoutEdges, {
         nodeWidth: NODE_W,
         nodeHeight: NODE_H,
         columnGap: NODE_COLUMN_GAP,
@@ -591,9 +979,94 @@ export function MapView() {
         componentGap: 52,
         focusId: resolvedFocusId,
       }),
-    [resolvedFocusId, visibleEdges, visibleItems],
+    [layoutEdges, lineageItems, resolvedFocusId],
   );
+  const storedPreviewOverlay = useMemo(
+    () =>
+      previewActive && previewEvidence && mode === "items"
+        ? buildPreviewOverlay(evidenceModel, data.workspace.fabricId, {
+            visibleItemIds: visibleIds,
+            laneX: 0,
+            nodeWidth: NODE_W,
+            rowGap: NODE_ROW_GAP,
+            top: PREVIEW_LANE_TOP,
+            expandedKeys,
+          })
+        : undefined,
+    [
+      data.workspace.fabricId,
+      evidenceModel,
+      expandedKeys,
+      mode,
+      previewActive,
+      previewEvidence,
+      visibleIds,
+    ],
+  );
+  const previewLayout = useMemo(() => layoutPreviewGraph(
+    lineageItems, storedPreviewOverlay, data.workspace.fabricId,
+    { nodeWidth: NODE_W, nodeHeight: NODE_H, columnGap: NODE_COLUMN_GAP, rowGap: NODE_ROW_GAP },
+    evidenceModel,
+  ), [data.workspace.fabricId, evidenceModel, lineageItems, storedPreviewOverlay]);
+  const externalOverlay = useMemo(
+    () =>
+      externalActive
+        ? buildExternalOverlay(externalLineage, {
+            visibleItemIds: visibleIds,
+            nodeWidth: NODE_W,
+            nodeHeight: NODE_H,
+            columnGap: NODE_COLUMN_GAP,
+            rowGap: NODE_ROW_GAP,
+            top: (atlasLayout.groups[0]?.y ?? 40) + 36,
+          })
+        : EMPTY_EXTERNAL_OVERLAY,
+    [atlasLayout.groups, externalActive, externalLineage, visibleIds],
+  );
+  const externalOffset = externalOverlay.nodes.length ? externalOverlay.width : 0;
+  const externalLaneTop = atlasLayout.groups[0]?.y ?? 40;
+  const shiftedAtlasLayout = useMemo(
+    () =>
+      externalOffset
+        ? {
+            ...atlasLayout,
+            width: atlasLayout.width + externalOffset,
+            height: Math.max(atlasLayout.height, externalOverlay.height + 24),
+            positions: new Map(
+              [...atlasLayout.positions].map(([id, point]) => [
+                id,
+                { x: point.x + externalOffset, y: point.y },
+              ]),
+            ),
+          }
+        : atlasLayout,
+    [atlasLayout, externalOffset, externalOverlay.height],
+  );
+  const externalNodeByKey = useMemo(
+    () => new Map(externalOverlay.nodes.map((node) => [node.key, node])),
+    [externalOverlay.nodes],
+  );
+  const selectExternal = (selection: ExternalSelection) => {
+    preserveMapViewport();
+    setRelationshipId("");
+    setExternalSel(selection);
+  };
+  const layout = previewActive ? previewLayout : shiftedAtlasLayout;
   const posOf = (id: string) => drag[id] ?? layout.positions.get(id) ?? { x: 0, y: 0 };
+  const externalPointOf = (key: string) => externalNodeByKey.get(key) ?? posOf(key);
+  const previewOverlay = storedPreviewOverlay && {
+    ...storedPreviewOverlay,
+    laneNodes: storedPreviewOverlay.laneNodes.map((node) => {
+      const point =
+        previewDrag[node.key] ??
+        previewLayout.positions.get(node.key) ??
+        { x: node.x, y: node.y };
+      return {
+        ...node,
+        ...point,
+        column: Math.round((point.x - 28) / NODE_COLUMN_GAP),
+      };
+    }),
+  };
   const bounds = useMemo(() => {
     let width = layout.width;
     let height = layout.height;
@@ -603,6 +1076,14 @@ export function MapView() {
     });
     return { width, height };
   }, [drag, layout.height, layout.width]);
+  const incidentRelationships = useMemo(() => {
+    if (!previewEvidence || !activeId) return [];
+    const key = itemRelationsNodeKey(data.workspace.fabricId, activeId);
+    return evidenceModel.relationships.filter(
+      (relationship) =>
+        relationship.source.key === key || relationship.target.key === key,
+    );
+  }, [activeId, data.workspace.fabricId, evidenceModel, previewEvidence]);
   const selectedMetadataEdges = useMemo(
     () => verifiedMetadataEdgesForItem(data.objectEdges, activeId),
     [activeId, data.objectEdges],
@@ -685,6 +1166,7 @@ export function MapView() {
             selected,
             schema,
             upstream,
+            downstream,
             itemById,
             lineageIndex,
             tableName,
@@ -703,6 +1185,7 @@ export function MapView() {
       selectedMetadataEdges,
       tableName,
       upstream,
+      downstream,
     ],
   );
   const objectGroups = useMemo(
@@ -737,6 +1220,10 @@ export function MapView() {
   const activeObject = objectNodeById.get(activeObjectId);
   const reportItemId =
     mode === "objects" ? activeObject?.itemId ?? activeId : activeId;
+  const reportExternal =
+    impactReportOpen && reportItemId
+      ? externalItemImpact(externalLineage, edges, reportItemId)
+      : undefined;
   const metadataReportObject =
     mode === "objects" ? activeObject?.metadataRef : undefined;
   const reportObject: SchemaObjectRef | undefined =
@@ -790,6 +1277,7 @@ export function MapView() {
     const url = new URL(window.location.href);
     url.searchParams.set("lineage", mode);
     if (activeId) url.searchParams.set("item", activeId);
+    else url.searchParams.delete("item");
     if (query) url.searchParams.set("q", query);
     else url.searchParams.delete("q");
     if (typeFilter !== "all") url.searchParams.set("type", typeFilter);
@@ -798,35 +1286,52 @@ export function MapView() {
     else url.searchParams.delete("health");
     if (impactMode) url.searchParams.set("impact", "focused");
     else url.searchParams.delete("impact");
-    if (mode === "objects" && objects.table) url.searchParams.set("table", objects.table);
+    if (mode === "objects" && !semanticObjectMode && objects.table) url.searchParams.set("table", objects.table);
     else url.searchParams.delete("table");
-    if (mode === "objects" && resolvedSourceFilter !== "all") {
+    if (mode === "objects" && !semanticObjectMode && resolvedSourceFilter !== "all") {
       url.searchParams.set("source", resolvedSourceFilter);
     } else {
       url.searchParams.delete("source");
     }
-    if (mode === "objects" && resolvedObjectKindFilter !== "all") {
+    if (mode === "objects" && !semanticObjectMode && resolvedObjectKindFilter !== "all") {
       url.searchParams.set("objectKind", resolvedObjectKindFilter);
     } else {
       url.searchParams.delete("objectKind");
     }
     if (tab !== "summary") url.searchParams.set("inspector", tab);
     else url.searchParams.delete("inspector");
+    if (lineageView !== "graph") url.searchParams.set("view", lineageView);
+    else url.searchParams.delete("view");
+    if (previewActive) url.searchParams.set("preview", PREVIEW_PARAM);
+    else url.searchParams.delete("preview");
+    if (previewActive && expandedKeys.length > 0) {
+      url.searchParams.set("expand", expandedKeys.join(","));
+    } else {
+      url.searchParams.delete("expand");
+    }
+    if (url.hash.replace(/^#/, "").split("?")[0] === "map-beta") {
+      url.hash = "#map";
+    }
     window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
   }, [
     activeId,
+    expandedKeys,
     healthFilter,
     impactMode,
+    lineageView,
     mode,
     objects.table,
+    previewActive,
     query,
     resolvedObjectKindFilter,
     resolvedSourceFilter,
+    semanticObjectMode,
     tab,
     typeFilter,
   ]);
 
   const nodeDown = (event: RPE<HTMLButtonElement>, id: string) => {
+    preserveMapViewport();
     event.currentTarget.setPointerCapture?.(event.pointerId);
     const multi = event.ctrlKey || event.metaKey || event.shiftKey;
     let selection = selectedItemIds;
@@ -846,7 +1351,22 @@ export function MapView() {
     };
     setDragId(id);
   };
-  const nodeMove = (event: RPE<HTMLButtonElement>) => {
+  const previewNodeDown = (
+    event: RPE<HTMLDivElement>,
+    key: string,
+  ) => {
+    preserveMapViewport();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    dragging.current = {
+      id: key,
+      ids: [key],
+      origins: { [key]: posOf(key) },
+      pointer: { x: event.clientX, y: event.clientY },
+      moved: false,
+    };
+    setDragId(key);
+  };
+  const nodeMove = (event: RPE<HTMLElement>) => {
     const current = dragging.current;
     if (!current) return;
     const dx = (event.clientX - current.pointer.x) / zoom;
@@ -864,8 +1384,7 @@ export function MapView() {
       return next;
     });
   };
-  const nodeUp = (event: RPE<HTMLButtonElement>) => {
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+  const finishNodeDrag = useCallback(() => {
     const moved = dragging.current?.moved;
     dragging.current = null;
     setDragId(null);
@@ -873,7 +1392,26 @@ export function MapView() {
     window.setTimeout(() => {
       suppressItemClick.current = false;
     }, 0);
+  }, []);
+  const nodeUp = (event: RPE<HTMLElement>) => {
+    if (
+      typeof event.currentTarget.hasPointerCapture !== "function" ||
+      event.currentTarget.hasPointerCapture(event.pointerId)
+    ) {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    }
+    finishNodeDrag();
   };
+  useEffect(() => {
+    if (!dragId) return;
+    const stop = () => finishNodeDrag();
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    return () => {
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+    };
+  }, [dragId, finishNodeDrag]);
   const resetObjectContext = (
     clearQuery = false,
     expandedItemId = activeId,
@@ -892,6 +1430,7 @@ export function MapView() {
   };
   const nodeClick = (event: RME<HTMLButtonElement>, id: string) => {
     if (suppressItemClick.current) return;
+    preserveMapViewport();
     const multi = event.ctrlKey || event.metaKey || event.shiftKey;
     if (multi) {
       const next = new Set(selectedItemIds);
@@ -904,6 +1443,8 @@ export function MapView() {
       setSelId(id);
     }
     resetObjectContext(false, id);
+    setRelationshipId("");
+    setExternalSel(null);
     setTab("summary");
   };
 
@@ -913,6 +1454,7 @@ export function MapView() {
     setFocusId(itemId);
     setSelectedItemIds(new Set([itemId]));
     resetObjectContext(true, itemId);
+    setRelationshipId("");
     setTypeFilter("all");
     setHealthFilter("all");
     setTab("summary");
@@ -950,7 +1492,7 @@ export function MapView() {
 
   const changeObjectTable = (nextTable: string) => {
     setTableName(nextTable);
-    if (selectedMetadataEdges.length > 0) {
+    if (objects.verifiedMetadata) {
       setSelectedObjectId("");
       setSelectedObjectIds(new Set());
       setObjectDrag({});
@@ -1042,7 +1584,7 @@ export function MapView() {
       current.ids.forEach((id) => {
         const origin = current.origins[id];
         next[id] = {
-          x: Math.max(12, origin.x + dx),
+          x: origin.x,
           y: Math.max(46, origin.y + dy),
         };
       });
@@ -1156,17 +1698,94 @@ export function MapView() {
   };
 
   const resetGraph = () => {
-    setDrag({});
-    setObjectDrag({});
-    setZoom(1);
-    setFocusId(activeId);
-    setSelectedItemIds(new Set(activeId ? [activeId] : []));
-    setSelectedObjectIds(
-      new Set(activeObjectId ? [activeObjectId] : []),
+    if (semanticObjectMode) {
+      setQuery("");
+      const url = new URL(window.location.href);
+      for (const key of [
+        "tables",
+        "object",
+        "dax",
+        "table",
+        "xray.model",
+        "xray.object",
+      ]) {
+        url.searchParams.delete(key);
+      }
+      window.history.replaceState(
+        null,
+        "",
+        `${url.pathname}${url.search}${url.hash}`,
+      );
+      setSemanticResetVersion((value) => value + 1);
+      return;
+    }
+    setAtlasDrag({});
+    setPreviewDrag({});
+    setZoom(DEFAULT_MAP_ZOOM);
+    setSelId("");
+    setFocusId("");
+    setSelectedItemIds(new Set());
+    setImpactMode(false);
+    setRelationshipId("");
+    setExternalSel(null);
+    setExpandedKeys([]);
+    setTypeFilter("all");
+    setHealthFilter("all");
+    resetObjectContext(true, "");
+    window.requestAnimationFrame(() => {
+      const viewport = mapRef.current;
+      if (typeof viewport?.scrollTo === "function") {
+        viewport.scrollTo({ top: 0, left: 0, behavior: "smooth" });
+      }
+    });
+  };
+
+  const openSemanticObjectInXRay = (objectKey: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("view", "xray");
+    url.searchParams.set("xray.model", activeId);
+    url.searchParams.set("xray.object", objectKey);
+    url.searchParams.set("item", activeId);
+    url.searchParams.set("object", objectKey);
+    window.history.replaceState(
+      null,
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
     );
-    window.requestAnimationFrame(() =>
-      mapRef.current?.scrollTo({ top: 0, left: 0, behavior: "smooth" }),
+    setLineageView("xray");
+  };
+
+  const openXRayObjectInObjectLineage = (
+    modelId: string,
+    objectKey: string,
+  ) => {
+    const objectTable = objectKey.split("\u0000")[1];
+    if (modelId !== activeId && itemById.has(modelId)) {
+      setSelId(modelId);
+      setFocusId(modelId);
+      setSelectedItemIds(new Set([modelId]));
+      resetObjectContext(true, modelId);
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.set("lineage", "objects");
+    url.searchParams.set("view", "graph");
+    url.searchParams.set("item", modelId);
+    url.searchParams.set("object", objectKey);
+    if (objectTable) {
+      url.searchParams.set(
+        "tables",
+        encodeURIComponent(objectTable),
+      );
+    }
+    url.searchParams.delete("table");
+    window.history.replaceState(
+      null,
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
     );
+    setMode("objects");
+    setLineageView("graph");
+    setQuery("");
   };
 
   const copyLink = async () => {
@@ -1179,7 +1798,11 @@ export function MapView() {
     }
   };
 
-  const accessRows = useMemo(() => buildAccessReviewRows(data), [data]);
+  const accessRows = derivedFromSnapshot(
+    data,
+    "access-review-rows",
+    buildAccessReviewRows,
+  );
   const effectiveAccess = useMemo(() => {
     return selectAccessByItem(accessRows, activeId).map((row) => ({
       principalRef: row.principalRef,
@@ -1204,42 +1827,247 @@ export function MapView() {
     ? `${portal}/groups/${encodeURIComponent(data.workspace.fabricId)}/list?experience=power-bi`
     : portal;
 
+  const laneByKey = new Map(
+    (previewOverlay?.laneNodes ?? []).map((node) => [node.key, node]),
+  );
+  const externalWorkspaceCount = new Set(
+    (previewOverlay?.laneNodes ?? [])
+      .filter((node) => !node.endpoint.isLocal)
+      .map((node) => node.endpoint.workspaceId),
+  ).size;
+  const laneGroups = (() => {
+    const groups: Array<{
+      key: string;
+      label?: string;
+      count: number;
+      x: number;
+      top: number;
+      bottom: number;
+    }> = [];
+    const labelled = new Set<string>();
+    const ordered = [...(previewOverlay?.laneNodes ?? [])].sort(
+      (left, right) => left.column - right.column || left.y - right.y,
+    );
+    for (const node of ordered) {
+      const last = groups[groups.length - 1];
+      const workspace = node.endpoint.workspaceId;
+      if (
+        last &&
+        last.key.startsWith(`${workspace}|${node.column}|`) &&
+        node.y - last.bottom <= NODE_ROW_GAP
+      ) {
+        last.bottom = node.y + NODE_H;
+        last.count += 1;
+        continue;
+      }
+      const first = !labelled.has(workspace);
+      labelled.add(workspace);
+      groups.push({
+        key: `${workspace}|${node.column}|${node.y}`,
+        label: first
+          ? node.endpoint.isLocal
+            ? "Not in this snapshot"
+            : node.endpoint.workspaceName ?? "Workspace name not reported"
+          : undefined,
+        count: 1,
+        x: node.x,
+        top: node.y,
+        bottom: node.y + NODE_H,
+      });
+    }
+    return groups.map((group) => ({
+      ...group,
+      total: (previewOverlay?.laneNodes ?? []).filter(
+        (node) => `${node.endpoint.workspaceId}` === group.key.split("|")[0],
+      ).length,
+    }));
+  })();
+  const overlayPoint = (
+    relationship: RelationshipEvidence,
+    key: string,
+  ): Point => {
+    const lane = laneByKey.get(key);
+    if (lane) return lane;
+    return posOf(
+      key === relationship.source.key
+        ? relationship.source.id
+        : relationship.target.id,
+    );
+  };
+  const selectedAuthoritativeKeys = new Set(
+    (selectedRelationship?.authoritative ?? []).map(lineageEdgeKey),
+  );
+
   return (
-    <div className="flex h-full min-h-[720px] flex-col xl:min-h-0">
-      <div className="atlas-page-header flex flex-wrap items-end justify-between border-b border-border">
-        <div>
-          <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-lineage-downstream">
-            Workspace topology
-          </div>
-          <h1 className="mt-[3px] text-[22px] font-bold">Map &amp; lineage</h1>
-          <div className="mt-[3px] text-[12px] text-muted-foreground">
-            Trace dependencies, inspect objects and estimate downstream change impact.
-          </div>
-        </div>
-        <div className="flex flex-wrap gap-[7px]">
+    <div className="flex h-full min-h-[720px] min-w-0 flex-col xl:min-h-0">
+      <PageHeader title="Map & lineage" purpose="Trace item and object dependencies."
+        className="shrink-0 border-b border-border"
+        help={<>
+          <p>Arrows run from source to consumer. Atlas includes saved object inventory; Preview supports item relations only.</p>
+          {itemRelationsEnabled && <PreviewApiNotice featureIds={[ITEM_RELATIONS_FEATURE_ID]} className="mt-m" />}
+        </>}
+        actions={<dl aria-label="Map summary" className="flex flex-wrap gap-l">
           {[
-            ["Items", items.length],
-            ["Links", edges.length],
-            ["Upstream", upstream.length],
-            ["Downstream", downstream.length],
-          ].map(([label, value]) => (
+            ["Items", previewActive && lineageView === "graph" ? visibleItems.length + laneByKey.size : items.length, false],
+            ["Relationships", relationshipCount, false],
+            ["Source", previewActive ? "Item Relations Preview" : "Atlas snapshot", false],
+          ].map(([label, value, warning]) => (
             <div
-              key={label}
-              className="min-w-[78px] rounded-lg border border-border bg-card px-[10px] py-[7px] shadow-fabric-2"
+              key={String(label)}
+              className={cn(
+                "flex items-baseline gap-s",
+                warning && "text-status-warning",
+              )}
             >
-              <div className="font-numeric text-[15px] font-bold">{value}</div>
-              <div className="text-[10px] text-muted-foreground">{label}</div>
+              <dt
+                className={cn(
+                  "text-200",
+                  warning ? "text-status-warning" : "text-muted-foreground",
+                )}
+              >
+                {label}
+              </dt>
+              <dd
+                className={cn(
+                  "font-numeric text-300 font-semibold",
+                  warning && "text-status-warning",
+                )}
+              >
+                {value}
+              </dd>
             </div>
           ))}
-        </div>
-      </div>
+        </dl>}
+      />
 
+      <Tabs.Root
+        value={lineageView}
+        onValueChange={(value) => setLineageView(value as LineageView)}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+      <div className="flex flex-wrap items-center justify-between gap-x-l border-b border-border bg-card px-l">
+        <Tabs.List
+          aria-label="Map and lineage views"
+          className="atlas-line-tabs max-w-full border-b-0"
+        >
+          {LINEAGE_VIEWS.map(({ id, label }) => (
+            <Tabs.Trigger
+              key={id}
+              value={id}
+              className="atlas-line-tab focus-visible:ring-inset focus-visible:ring-offset-0"
+            >
+              {label}
+            </Tabs.Trigger>
+          ))}
+        </Tabs.List>
+        {itemRelationsEnabled && (
+          <div className="my-xs flex max-w-full flex-wrap items-center gap-x-s rounded-lg border border-lineage-upstream/30 bg-lineage-upstream/5 px-s">
+          <ToggleSwitch
+            checked={includePreview}
+            onChange={(checked) => {
+              setIncludePreview(checked);
+              setRelationshipId("");
+            }}
+            label="Item Relations API evidence (Preview)"
+            tone="preview"
+            describedBy="map-preview-boundary"
+          />
+          <span aria-hidden="true" className="rounded-md bg-card px-s py-xxs text-200 font-semibold text-lineage-upstream">{includePreview ? "On" : "Off"}</span>
+          <p id="map-preview-boundary" className="sr-only">
+            Preview shows item relations only. Turn it off to return to your Atlas view.
+          </p>
+          </div>
+        )}
+      </div>
+      {previewActive && (
+        <div className="flex flex-col gap-s border-b border-border bg-secondary px-l py-s">
+          <ItemRelationsEvidenceStatus
+            state={previewState}
+            model={evidenceModel}
+            currentSnapshotId={data.workspace.snapshotId}
+            onRetry={() => setEvidenceAttempt((attempt) => attempt + 1)}
+          />
+          {previewOverlay && previewOverlay.expansions.length > 0 && (
+            <nav
+              aria-label="Cross-workspace exploration path"
+              className="flex flex-wrap items-center gap-x-s gap-y-xxs rounded-lg border border-lineage-upstream/30 bg-card px-m py-s text-200"
+            >
+              <span className="font-semibold text-foreground">Explored</span>
+              <span className="text-muted-foreground">
+                {data.workspace.displayName}
+              </span>
+              {previewOverlay.expansions.map((expansion) => (
+                <span key={expansion.key} className="flex items-center gap-xs">
+                  <ChevronRight className="icon-size-100 text-muted-foreground" aria-hidden="true" />
+                  <span className="text-foreground">
+                    {expansion.endpoint.workspaceName ?? "Workspace name not reported"}:{" "}
+                    {expansion.endpoint.displayName}
+                  </span>
+                  <span className="text-muted-foreground">
+                    +{expansion.revealed}
+                    {expansion.withheld > 0 ? `, ${expansion.withheld} not shown (limit)` : ""}
+                  </span>
+                </span>
+              ))}
+              <button
+                type="button"
+                onClick={() => setExpandedKeys([])}
+                className="ml-auto font-semibold text-primary hover:underline"
+              >
+                Reset exploration
+              </button>
+            </nav>
+          )}
+        </div>
+      )}
+
+      <Tabs.Content
+        value="xray"
+        className="flex min-h-0 flex-1 flex-col focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      >
+        <SemanticXRayPanel
+          onOpenObjectLineage={openXRayObjectInObjectLineage}
+        />
+      </Tabs.Content>
+      <Tabs.Content
+        value="evidence"
+        className="flex min-h-0 flex-1 flex-col focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      >
+        <LineageEvidencePanel
+          model={evidenceModel}
+          previewState={previewState}
+          sourceMode={previewActive ? "preview" : "atlas"}
+          snapshotSyncedAt={data.workspace.syncedAt}
+          itemNames={itemNames}
+          selectedId={relationshipId}
+          onSelect={setRelationshipId}
+        />
+      </Tabs.Content>
+      <Tabs.Content
+        value="changes"
+        className="flex min-h-0 flex-1 flex-col focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      >
+        <LineageChangesPanel previewIncluded={previewActive} />
+      </Tabs.Content>
+      <Tabs.Content
+        value="graph"
+        className="flex min-h-0 flex-1 flex-col focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      >
       <div className="atlas-toolbar flex flex-wrap items-center border-b border-border bg-card px-l py-s shadow-fabric-2">
+        {externalWorkspaceCount > 0 && (
+          <span className="shrink-0 whitespace-nowrap rounded-md bg-lineage-upstream/10 px-s py-xxs text-200 font-semibold text-lineage-upstream">
+            +{externalWorkspaceCount} workspaces via Beta
+          </span>
+        )}
         <div className="flex rounded-md border border-border bg-secondary p-[2px]">
           {(["items", "objects"] as const).map((value) => (
             <button
               key={value}
               type="button"
+              disabled={previewActive && value === "objects"}
+              aria-label={value}
+              aria-current={mode === value ? "true" : undefined}
+              title={previewActive && value === "objects" ? "Item Relations does not provide object lineage." : undefined}
               onClick={() => {
                 setMode(value);
                 if (value === "objects") {
@@ -1253,10 +2081,11 @@ export function MapView() {
                 mode === value && "bg-card text-brand-foreground shadow-fabric-2",
               )}
             >
-              {value}
+              {value === "items" ? "Item lineage" : "Object lineage"}
             </button>
           ))}
         </div>
+        {previewActive && <span className="text-200 text-muted-foreground">Items only in Preview; object lineage stays in Atlas.</span>}
         <label className="relative min-w-[180px] flex-1 sm:max-w-[280px]">
           <Search
             size={14}
@@ -1265,7 +2094,11 @@ export function MapView() {
           <span className="sr-only">Search lineage</span>
           <input
             value={query}
-            onChange={(event) => changeQuery(event.target.value)}
+            onChange={(event) =>
+              semanticObjectMode
+                ? setQuery(event.target.value)
+                : changeQuery(event.target.value)
+            }
             placeholder={mode === "items" ? "Search items…" : "Search objects…"}
             className="w-full rounded-lg border border-input bg-card pl-[31px] pr-m outline-none"
           />
@@ -1307,7 +2140,11 @@ export function MapView() {
             </select>
           </>
         ) : (
-          selectedMetadataEdges.length > 0 ? (
+          semanticObjectMode ? (
+            <span className="text-200 text-muted-foreground">
+              Whole-model search · bounded multi-table view
+            </span>
+          ) : objects.verifiedMetadata ? (
             <>
               {metadataSourceOptions.length > 0 && (
                 <select
@@ -1376,13 +2213,50 @@ export function MapView() {
             )
           )
         )}
+        {mode === "items" && (
+          <>
+            <ToggleSwitch
+              checked={showDataFlow}
+              onChange={setShowDataFlow}
+              label="Data flow relations"
+              className="ml-auto"
+            />
+            <ToggleSwitch
+              checked={showControl}
+              onChange={setShowControl}
+              label="Control relations"
+              tone="preview"
+            />
+            {!previewActive && (
+              <ToggleSwitch
+                checked={showExternal && externalLineage.edges.length > 0}
+                disabled={externalLineage.edges.length === 0}
+                title={externalLineage.edges.length === 0
+                  ? "Import an OpenLineage file in External lineage to show upstream systems here"
+                  : "Show lineage imported from systems outside Fabric"}
+                onChange={(value) => {
+                  setShowExternal(value);
+                  setAtlasDrag({});
+                  setExternalSel(null);
+                }}
+                label="External lineage"
+              />
+            )}
+            {!previewActive && (
+              <OpenLineageExportDialog selection={[...selectedItemIds]} />
+            )}
+          </>
+        )}
         {mode === "items" && <button
           type="button"
           role="switch"
           aria-checked={impactMode}
-          onClick={() => setImpactMode((current) => !current)}
+          onClick={() => {
+            preserveMapViewport();
+            setImpactMode((current) => !current);
+          }}
           className={cn(
-            "ml-auto flex items-center gap-s rounded-lg border px-m font-semibold",
+            "flex items-center gap-s rounded-lg border px-m font-semibold",
             impactMode
               ? "border-lineage-upstream/50 bg-lineage-upstream/10 text-lineage-upstream"
               : "border-border text-muted-foreground",
@@ -1409,7 +2283,7 @@ export function MapView() {
             Focus selection
           </button>
         )}
-        {(mode === "items"
+        {!semanticObjectMode && (mode === "items"
           ? selectedItemIds.size
           : selectedObjectIds.size) > 1 && (
           <span className="rounded-lg border border-primary/30 bg-primary/10 px-[9px] py-[7px] text-[11px] font-semibold text-primary">
@@ -1429,7 +2303,7 @@ export function MapView() {
         </button>
       </div>
 
-      {mode === "objects" && objectGroups.length > 0 && (
+      {mode === "objects" && !semanticObjectMode && objectGroups.length > 0 && (
         <section
           aria-label="Object item groups"
           className="flex flex-wrap items-center gap-m border-b border-border bg-secondary/70 px-l py-s"
@@ -1511,6 +2385,20 @@ export function MapView() {
       )}
 
       <div className="flex min-h-0 flex-1 flex-col xl:flex-row">
+        {semanticObjectMode && selected ? (
+          <ObjectLineageCanvas
+            key={`${selected.fabricId}:${semanticResetVersion}`}
+            data={data}
+            item={selected}
+            tables={schema}
+            query={query}
+            onOpenXRay={openSemanticObjectInXRay}
+            onSelectItem={(itemId) => {
+              if (switchActiveItem(itemId)) setMode("items");
+            }}
+          />
+        ) : (
+        <>
         <div
           ref={mapRef}
           onPointerDown={mapPanStart}
@@ -1522,11 +2410,22 @@ export function MapView() {
             isPanning ? "cursor-grabbing select-none" : "cursor-grab",
           )}
         >
+          {mode === "items" && previewActive && !previewOverlay?.edges.length && (
+            <p role="status" className="sticky left-0 top-0 z-20 w-fit rounded-lg border border-border bg-card px-m py-s text-200 text-muted-foreground">
+              {previewState.status === "loading" ? "Loading Preview relations. Atlas links are hidden."
+                : visibleItems.length ? "No Preview relations to draw. Showing items without Atlas links."
+                  : "No items match this view."}
+            </p>
+          )}
           {mode === "objects" && (
             <div className="sticky left-[16px] top-[12px] z-20 max-w-[500px] rounded-lg border border-border bg-card px-[10px] py-[7px] text-[11px] text-muted-foreground shadow-fabric-4">
               {objects.verifiedMetadata
                 ? "Verified object metadata is shown from the selected item snapshot."
-                : "Object metadata is exact; field-to-report usage remains item-level because Fabric does not expose visual field bindings through the current APIs."}
+                : selected?.itemType === "Notebook" &&
+                    schema.length === 0 &&
+                    objects.nodes.length > 0
+                  ? "No direct notebook object references were resolved. Showing verified item-level dependencies."
+                  : "Stored object inventory. Consumer links are item-level unless a verified object binding was collected."}
               {objects.truncated
                 ? ` The view is limited to ${MAX_VISIBLE_OBJECT_EDGES} edges. Narrow the source, object or kind filter for the remaining relationships.`
                 : ""}
@@ -1543,11 +2442,28 @@ export function MapView() {
             >
               {mode === "items" ? (
                 <>
+                  {Array.from({ length: previewActive ? layout.stageCount : LINEAGE_STAGE_LABELS.length }, (_, index) => (
+                    <div
+                      key={`stage-lane-${index}`}
+                      data-testid="map-stage-lane"
+                      className="pointer-events-none absolute rounded-xl border border-dashed border-border bg-background/40"
+                      style={{
+                        left: 28 + externalOffset + index * NODE_COLUMN_GAP - 12,
+                        width: NODE_W + 24,
+                        top: externalLaneTop,
+                        height: Math.max(0, layout.height - externalLaneTop - 14),
+                      }}
+                    />
+                  ))}
                   {layout.groups.map((group) => (
                     <div
                       key={group.id}
-                      className="pointer-events-none absolute left-[14px] right-[14px] rounded-xl border border-border/60 bg-card/30"
-                      style={{ top: group.y, height: group.height }}
+                      className="pointer-events-none absolute left-[14px] right-[14px] rounded-xl border border-dashed border-border/50"
+                      style={{
+                        top: group.y,
+                        height: group.height,
+                        left: externalOffset ? 14 + externalOffset : undefined,
+                      }}
                     >
                       <span className="absolute left-[12px] top-[8px] max-w-[280px] truncate rounded-md bg-background/80 px-[7px] py-[2px] text-[9px] font-bold uppercase tracking-[0.1em] text-muted-foreground">
                         {group.label}
@@ -1557,11 +2473,13 @@ export function MapView() {
                   <div
                     className="pointer-events-none absolute inset-x-0 top-[9px] z-[2] grid"
                     style={{
-                      gridTemplateColumns: `repeat(${LINEAGE_STAGE_LABELS.length}, 285px)`,
-                      paddingLeft: 28,
+                      gridTemplateColumns: `repeat(${previewActive ? layout.stageCount : LINEAGE_STAGE_LABELS.length}, ${NODE_COLUMN_GAP}px)`,
+                      paddingLeft: 28 + externalOffset,
                     }}
                   >
-                    {LINEAGE_STAGE_LABELS.map((label) => (
+                    {(previewActive
+                      ? Array.from({ length: layout.stageCount }, (_, index) => index === 0 ? "Sources" : `Consumers ${index}`)
+                      : LINEAGE_STAGE_LABELS).map((label) => (
                       <div
                         key={label}
                         className="flex items-center gap-[7px] pr-[20px] text-[10px] font-bold uppercase tracking-[0.12em] text-muted-foreground"
@@ -1583,40 +2501,56 @@ export function MapView() {
                         ["up", UP],
                         ["down", DOWN],
                         ["broken", "var(--color-destructive)"],
-                      ].map(([id, fill]) => (
+                        ["preview-data", DOWN],
+                        ["preview-control", PREVIEW],
+                        ["preview-lifecycle", "var(--color-status-warning)"],
+                        ["preview-association", "var(--color-lineage-neutral)"],
+                        ["preview-unknown", "var(--color-muted-foreground)"],
+                        ["preview-visibility", "var(--color-muted-foreground)"],
+                      ].map(([id, stroke]) => (
                         <marker
                           key={id}
                           id={`atlas-${id}`}
                           markerWidth="7"
                           markerHeight="7"
-                          refX="6.2"
+                          refX={LINEAGE_ARROW_TIP}
                           refY="3.5"
+                          markerUnits="userSpaceOnUse"
                           orient="auto"
                         >
-                          <path d="M0 0 7 3.5 0 7Z" fill={fill} />
+                          <path
+                            d="M1 0.75 7 3.5 1 6.25"
+                            fill="none"
+                            stroke={stroke}
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
                         </marker>
                       ))}
                     </defs>
-                    {visibleEdges.map((edge) => {
+                    {!previewActive && visibleEdges.map((edge) => {
+                      if (!familyVisible(snapshotRelationFamily(edge.relation))) {
+                        return null;
+                      }
                       const source = posOf(edge.source);
                       const target = posOf(edge.target);
                       const key = lineageEdgeKey(edge);
                       const isUp = impact.upstream.edgeKeys.has(key);
                       const isDown = impact.downstream.edgeKeys.has(key);
-                      const active = isUp || isDown;
+                      const active =
+                        isUp || isDown || selectedAuthoritativeKeys.has(key);
                       const color = edge.broken
                         ? "var(--color-destructive)"
                         : isUp
                           ? UP
-                          : isDown
-                            ? DOWN
-                            : "var(--color-lineage-neutral)";
+                          : DOWN;
                       return (
                         <g key={key}>
                           <title>{edge.relation}</title>
                           <path
                             className={active && !edge.broken ? "atlas-flow" : undefined}
-                            d={curve(source, target)}
+                            d={lineageCurve(source, target, NODE_W, NODE_H, zoom).path}
                             fill="none"
                             stroke={color}
                             strokeWidth={active ? 2.6 : 1.5}
@@ -1639,19 +2573,108 @@ export function MapView() {
                                   : undefined
                             }
                             markerEnd={`url(#atlas-${
-                              edge.broken
-                                ? "broken"
-                                : isUp
-                                  ? "up"
-                                  : isDown
-                                    ? "down"
-                                    : "default"
+                              edge.broken ? "broken" : isUp ? "up" : "down"
                             })`}
                           />
                         </g>
                       );
                     })}
+                    {previewOverlay?.edges.map((overlayEdge) => {
+                      const relationship = evidenceModel.byId.get(
+                        overlayEdge.relationshipId,
+                      );
+                      if (!relationship) return null;
+                      const { edge } = overlayEdge.entry;
+                      if (!familyVisible(previewRelationFamily(edge.semantics.flow))) {
+                        return null;
+                      }
+                      const selectedEdge =
+                        relationship.id === relationshipId;
+                      const flow = edge.semantics.flow;
+                      const style = previewEdgeStyle(flow);
+                      const curve = lineageCurve(
+                        overlayPoint(relationship, overlayEdge.sourceKey),
+                        overlayPoint(relationship, overlayEdge.targetKey),
+                        NODE_W,
+                        NODE_H,
+                        zoom,
+                      );
+                      return (
+                        <g
+                          key={edge.id}
+                          data-evidence-source={edge.evidenceSource}
+                        >
+                          <title>
+                            {`Item Relations API (Beta): ${edge.relation.relationType}`}
+                          </title>
+                          <path
+                            d={curve.path}
+                            fill="none"
+                            stroke={style.color}
+                            strokeWidth={selectedEdge ? 2.8 : 1.8}
+                            strokeOpacity={
+                              selectedEdge
+                                ? 1
+                                : impactMode && activeId
+                                  ? 0.25
+                                  : 0.85
+                            }
+                            strokeDasharray={style.dash}
+                            markerEnd={`url(#atlas-preview-${flow})`}
+                          />
+                          {(previewOverlay?.edges.length ?? 0) <= 80 && (
+                            <text
+                              x={curve.label.x}
+                              y={curve.label.y - 7}
+                              textAnchor="middle"
+                              fill="var(--color-muted-foreground)"
+                              stroke="var(--color-background)"
+                              strokeWidth="4"
+                              paintOrder="stroke"
+                              fontSize="10"
+                              fontWeight="600"
+                            >
+                              {edge.relation.relationType}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                    {externalOffset > 0 && (
+                      <ExternalEdges
+                        overlay={externalOverlay}
+                        pointOf={externalPointOf}
+                        width={NODE_W}
+                        height={NODE_H}
+                        zoom={zoom}
+                        selectedJob={externalSel?.kind === "job" ? externalSel.key : undefined}
+                        onSelect={selectExternal}
+                      />
+                    )}
                   </svg>
+                  {externalOffset > 0 && (
+                    <>
+                      <ExternalLane
+                        overlay={externalOverlay}
+                        top={externalLaneTop}
+                        height={layout.height - externalLaneTop - 14}
+                      />
+                      <ExternalNodes
+                        overlay={externalOverlay}
+                        selection={externalSel}
+                        onSelect={selectExternal}
+                        width={NODE_W}
+                        height={NODE_H}
+                      />
+                      <ExternalBadges
+                        badges={externalOverlay.badges}
+                        pointOf={posOf}
+                        width={NODE_W}
+                        selection={externalSel}
+                        onSelect={selectExternal}
+                      />
+                    </>
+                  )}
                   {activeId && (
                     <section
                       aria-live="polite"
@@ -1715,12 +2738,18 @@ export function MapView() {
                         key={item.fabricId}
                         type="button"
                         aria-pressed={selectedNode}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          preserveMapViewport();
+                        }}
                         onClick={(event) => nodeClick(event, item.fabricId)}
                         aria-label={`${item.displayName}, ${typeMeta(item.itemType).label}, ${item.health}`}
                         title={item.displayName}
                         onPointerDown={(event) => nodeDown(event, item.fabricId)}
                         onPointerMove={nodeMove}
                         onPointerUp={nodeUp}
+                        onPointerCancel={nodeUp}
+                        onLostPointerCapture={finishNodeDrag}
                         className={cn(
                           "absolute flex touch-none select-none items-center gap-[10px] rounded-lg border bg-card px-[12px] text-left shadow-fabric-2 transition-[box-shadow,opacity,border-color,transform] hover:-translate-y-[1px] hover:shadow-fabric-8",
                           selectedNode ? "border-primary/70" : "border-border",
@@ -1751,17 +2780,105 @@ export function MapView() {
                         )}
                         <TypeGlyph type={item.itemType} size={34} />
                         <span className="min-w-0 flex-1">
-                          <span className="line-clamp-2 break-words text-200 font-semibold leading-200">
+                          <span className="line-clamp-1 break-all text-200 font-semibold leading-200">
                             {item.displayName}
                           </span>
-                          <span className="mt-xs line-clamp-1 text-200 leading-200 text-muted-foreground">
-                            {typeMeta(item.itemType).label} · {item.health}
+                          <span className="line-clamp-1 text-200 leading-200 text-muted-foreground">
+                            {typeMeta(item.itemType).label}
+                          </span>
+                          <span className="line-clamp-1 text-200 leading-200 text-muted-foreground">
+                            {data.workspace.displayName}
                           </span>
                         </span>
-                        <HealthDot health={item.health} />
+                        <span className="flex flex-col items-center gap-xs self-start pt-s">
+                          <HealthDot health={item.health} />
+                        </span>
                       </button>
                     );
                   })}
+                  {laneGroups.map((group) => (
+                    <div
+                      key={group.key}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute z-[1] rounded-xl border border-dashed border-lineage-upstream/50 bg-lineage-upstream/5"
+                      style={{
+                        left: group.x - 12,
+                        top: group.top - (group.label ? 34 : 12),
+                        width: NODE_W + 24,
+                        height: group.bottom - group.top + (group.label ? 46 : 24),
+                      }}
+                    >
+                      {group.label && (
+                        <span className="absolute left-m top-xs flex max-w-[calc(100%-24px)] items-center gap-xs text-200 font-semibold text-foreground">
+                          <Database className="icon-size-200 shrink-0 text-lineage-upstream" aria-hidden="true" />
+                          <span className="truncate">{group.label}</span>
+                          <span className="shrink-0 font-normal text-muted-foreground">
+                            · {group.total} item{group.total === 1 ? "" : "s"} · Beta
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                  {previewOverlay?.laneNodes.map((node) => (
+                    <div
+                      key={node.key}
+                      data-preview-node
+                      title={`${node.endpoint.displayName} (${node.endpoint.workspaceName ?? "workspace name not reported"})`}
+                      onPointerDown={(event) =>
+                        previewNodeDown(event, node.key)
+                      }
+                      onPointerMove={nodeMove}
+                      onPointerUp={nodeUp}
+                      onPointerCancel={nodeUp}
+                      onLostPointerCapture={finishNodeDrag}
+                      className="absolute z-[3] flex touch-none cursor-move select-none items-center gap-[10px] rounded-lg border border-lineage-upstream/40 bg-card px-[12px] text-left shadow-fabric-2"
+                      style={{
+                        left: node.x,
+                        top: node.y,
+                        width: NODE_W,
+                        height: NODE_H,
+                      }}
+                    >
+                      <TypeGlyph
+                        type={(node.endpoint.itemType ?? "Unknown") as Item["itemType"]}
+                        size={34}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="line-clamp-1 break-all text-200 font-semibold leading-200">
+                          {node.endpoint.displayName}
+                        </span>
+                        <span className="line-clamp-1 text-200 leading-200 text-muted-foreground">
+                          {typeMeta(node.endpoint.itemType).label}
+                        </span>
+                        <span className="line-clamp-1 text-200 leading-200 text-muted-foreground">
+                          {node.endpoint.isLocal
+                            ? "Not in this snapshot"
+                            : node.endpoint.workspaceName ?? "Workspace name not reported"}
+                        </span>
+                      </span>
+                      {node.hiddenNeighbors > 0 && !node.expanded && (
+                        <button
+                          type="button"
+                          aria-expanded={false}
+                          aria-label={`Expand stored relations of ${node.endpoint.displayName} (${node.hiddenNeighbors} hidden)`}
+                          title={`Show ${node.hiddenNeighbors} more stored relation${node.hiddenNeighbors === 1 ? "" : "s"}`}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setExpandedKeys((current) =>
+                              current.includes(node.key) || current.length >= MAX_EXPANSIONS
+                                ? current
+                                : [...current, node.key],
+                            );
+                          }}
+                          className="flex h-[28px] min-w-[28px] shrink-0 items-center justify-center gap-xxs rounded-full border border-lineage-upstream/70 bg-card px-xs text-200 font-semibold text-lineage-upstream hover:bg-lineage-upstream/10"
+                        >
+                          <Plus className="icon-size-100" aria-hidden="true" />
+                          {node.hiddenNeighbors}
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </>
               ) : objects.nodes.length > 0 ? (
                 <>
@@ -1793,31 +2910,55 @@ export function MapView() {
                         id="atlas-object-downstream"
                         markerWidth="7"
                         markerHeight="7"
-                        refX="6.2"
+                        refX={LINEAGE_ARROW_TIP}
                         refY="3.5"
+                        markerUnits="userSpaceOnUse"
                         orient="auto"
                       >
-                        <path d="M0 0 7 3.5 0 7Z" fill={DOWN} />
+                        <path
+                          d="M1 0.75 7 3.5 1 6.25"
+                          fill="none"
+                          stroke={DOWN}
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
                       </marker>
                       <marker
                         id="atlas-object-upstream"
                         markerWidth="7"
                         markerHeight="7"
-                        refX="6.2"
+                        refX={LINEAGE_ARROW_TIP}
                         refY="3.5"
+                        markerUnits="userSpaceOnUse"
                         orient="auto"
                       >
-                        <path d="M0 0 7 3.5 0 7Z" fill={UP} />
+                        <path
+                          d="M1 0.75 7 3.5 1 6.25"
+                          fill="none"
+                          stroke={UP}
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
                       </marker>
                       <marker
                         id="atlas-object-neutral"
                         markerWidth="7"
                         markerHeight="7"
-                        refX="6.2"
+                        refX={LINEAGE_ARROW_TIP}
                         refY="3.5"
+                        markerUnits="userSpaceOnUse"
                         orient="auto"
                       >
-                        <path d="M0 0 7 3.5 0 7Z" fill="var(--color-lineage-neutral)" />
+                        <path
+                          d="M1 0.75 7 3.5 1 6.25"
+                          fill="none"
+                          stroke="var(--color-lineage-neutral)"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
                       </marker>
                     </defs>
                     {objects.edges.map((edge) => {
@@ -1840,7 +2981,7 @@ export function MapView() {
                           <title>{edge.relation}</title>
                           <path
                             className={active ? "atlas-flow" : undefined}
-                            d={curve(source, target, OBJECT_W, OBJECT_H)}
+                            d={lineageCurve(source, target, OBJECT_W, OBJECT_H, zoom).path}
                             fill="none"
                             stroke={color}
                             strokeWidth={active ? 2.6 : edge.structural ? 1.3 : 1.8}
@@ -2007,8 +3148,26 @@ export function MapView() {
             </div>
           </div>
 
+          {(!previewActive || previewEvidence) && <LineageSourceLegend
+            mode={mode}
+            previewIncluded={previewActive}
+            external={externalOffset > 0}
+            previewControl={
+              showControl &&
+              (previewOverlay?.edges.some(
+                (edge) =>
+                  previewRelationFamily(edge.entry.edge.semantics.flow) === "control",
+              ) ??
+                false)
+            }
+          />}
+
+          <div className="sticky bottom-[14px] float-right z-20 mr-[14px] flex w-fit flex-col items-end gap-s">
           {mode === "items" && visibleItems.length > 0 && (
-            <div className="pointer-events-none absolute right-[16px] top-[16px] z-20 h-[90px] w-[146px] overflow-hidden rounded-lg border border-border bg-card shadow-fabric-4">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none relative h-[90px] w-[160px] overflow-hidden rounded-lg border border-border bg-card shadow-fabric-4"
+            >
               {visibleItems.map((item) => {
                 const point = posOf(item.fabricId);
                 return (
@@ -2021,38 +3180,40 @@ export function MapView() {
                       impact.downstream.ids.has(item.fabricId) && "bg-lineage-downstream",
                     )}
                     style={{
-                      left: 7 + (point.x / Math.max(bounds.width, 1)) * 132,
+                      left: 7 + (point.x / Math.max(bounds.width, 1)) * 140,
                       top: 7 + (point.y / Math.max(bounds.height, 1)) * 76,
                     }}
                   />
                 );
               })}
+              {externalOverlay.nodes.map((node) => (
+                <span
+                  key={node.key}
+                  className="absolute h-[5px] w-[13px] rounded-sm border border-dashed border-[#0078d4]"
+                  style={{
+                    left: 7 + (node.x / Math.max(bounds.width, 1)) * 140,
+                    top: 7 + (node.y / Math.max(bounds.height, 1)) * 76,
+                  }}
+                />
+              ))}
+              {previewOverlay?.laneNodes.map((node) => (
+                <span
+                  key={node.key}
+                  className="absolute h-[5px] w-[13px] rounded-sm border border-dashed border-lineage-upstream"
+                  style={{
+                    left: 7 + (node.x / Math.max(bounds.width, 1)) * 140,
+                    top: 7 + (node.y / Math.max(bounds.height, 1)) * 76,
+                  }}
+                />
+              ))}
               <span className="absolute inset-[7px] rounded border border-primary/60 bg-primary/5" />
             </div>
           )}
-
-          <div className="sticky bottom-[14px] left-[14px] z-20 ml-[14px] flex w-fit flex-wrap items-center gap-[12px] rounded-lg border border-border bg-card px-[11px] py-[8px] text-[10px] text-muted-foreground shadow-fabric-4">
-            <span className="flex items-center gap-[5px] text-lineage-upstream">
-              <span className="w-[18px] border-t-2 border-dashed border-lineage-upstream" /> upstream
-            </span>
-            <span className="flex items-center gap-[5px] text-lineage-downstream">
-              <span className="h-[2px] w-[18px] bg-lineage-downstream" /> downstream
-            </span>
-            <span className="flex items-center gap-[5px]">
-              <HealthDot health="healthy" size={7} /> healthy
-            </span>
-            <span>
-              {mode === "items"
-                ? "Ctrl/Cmd+click to multi-select · drag selection"
-                : "Ctrl/Cmd+click to multi-select · drag objects"}
-            </span>
-          </div>
-
-          <div className="sticky bottom-[14px] float-right z-20 mr-[14px] flex w-fit items-center gap-[3px] rounded-lg border border-border bg-card p-[3px] shadow-fabric-4">
+          <div className="flex w-fit items-center gap-[3px] rounded-lg border border-border bg-card p-[3px] shadow-fabric-4">
             <button
               type="button"
               aria-label="Zoom out"
-              onClick={() => setZoom((value) => Math.max(0.55, value - 0.1))}
+              onClick={() => setZoom((value) => stepMapZoom(value, -1))}
               className="flex h-[30px] w-[30px] items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
             >
               <ZoomOut size={14} />
@@ -2063,7 +3224,7 @@ export function MapView() {
             <button
               type="button"
               aria-label="Zoom in"
-              onClick={() => setZoom((value) => Math.min(1.35, value + 0.1))}
+              onClick={() => setZoom((value) => stepMapZoom(value, 1))}
               className="flex h-[30px] w-[30px] items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
             >
               <ZoomIn size={14} />
@@ -2078,6 +3239,7 @@ export function MapView() {
               <Maximize2 size={14} />
             </button>
           </div>
+          </div>
         </div>
 
         <ResizableInspector
@@ -2086,6 +3248,24 @@ export function MapView() {
           error={inspectorWidth.error}
           className="border-t border-border bg-card xl:border-l xl:border-t-0"
         >
+          {selectedRelationship ? (
+            <RelationshipEvidencePane
+              relationship={selectedRelationship}
+              sourceMode={previewActive ? "preview" : "atlas"}
+              snapshotSyncedAt={data.workspace.syncedAt}
+              itemNames={itemNames}
+              onClose={() => setRelationshipId("")}
+            />
+          ) : externalSel && externalOffset > 0 ? (
+            <ExternalMapInspector
+              selection={externalSel}
+              overlay={externalOverlay}
+              lineage={externalLineage}
+              snapshot={edges}
+              itemById={itemById}
+              onClose={() => setExternalSel(null)}
+            />
+          ) : (
           <Tabs.Root
             value={tab}
             onValueChange={(value) => setTab(value as InspectorTab)}
@@ -2227,7 +3407,74 @@ export function MapView() {
                           </Card>
                         ))}
                       </div>
+                      {externalImpact.upstream.length + externalImpact.downstream.length > 0 && (
+                        <div
+                          data-testid="impact-external"
+                          className="mt-[7px] rounded-lg border border-dashed border-[#0078d4]/50 bg-[#0078d4]/5 px-[9px] py-[7px] text-[11px]"
+                        >
+                          <div className="flex items-center gap-s font-semibold text-[#0078d4]">
+                            <span className="rounded-sm border border-[#0078d4]/40 px-[4px] text-[9.5px] uppercase tracking-wide">
+                              External
+                            </span>
+                            OpenLineage · {externalImpact.upstream.length} upstream · {externalImpact.downstream.length} downstream
+                          </div>
+                          <div className="mt-[4px] break-words text-muted-foreground">
+                            {[...externalImpact.upstream, ...externalImpact.downstream]
+                              .map((d) => `${d.name} (${d.platform})`)
+                              .join(", ")}
+                          </div>
+                        </div>
+                      )}
                     </div>
+                    {previewEvidence && (
+                      <div>
+                        <SectionLabel>
+                          Relationship evidence · {incidentRelationships.length}
+                        </SectionLabel>
+                        <div className="mt-[7px] flex flex-col gap-xxs">
+                          {incidentRelationships.length === 0 && (
+                            <span className="text-200 text-muted-foreground">
+                              Neither source reports a relationship for this
+                              item.
+                            </span>
+                          )}
+                          {incidentRelationships.slice(0, 8).map((relationship) => (
+                            <button
+                              key={relationship.id}
+                              type="button"
+                              onClick={() => setRelationshipId(relationship.id)}
+                              className="atlas-row flex min-h-[var(--atlas-touch-target)] flex-wrap items-center gap-s rounded-lg px-[7px] text-left hover:bg-accent"
+                            >
+                              <span className="min-w-0 flex-1 break-words text-200 font-semibold">
+                                {relationship.source.displayName}{" "}
+                                <span aria-hidden="true">→</span>
+                                <span className="sr-only"> to </span>{" "}
+                                {relationship.target.displayName}
+                              </span>
+                              <span className="rounded-md border border-lineage-upstream/35 bg-lineage-upstream/10 px-s py-xxs text-200 font-semibold text-lineage-upstream">
+                                {[
+                                  ...new Set(
+                                    relationship.preview.map(
+                                      (entry) =>
+                                        entry.edge.relation.relationType,
+                                    ),
+                                  ),
+                                ].join(" · ")}
+                              </span>
+                            </button>
+                          ))}
+                          {incidentRelationships.length > 8 && (
+                            <button
+                              type="button"
+                              onClick={() => setLineageView("evidence")}
+                              className="self-start text-200 font-semibold text-primary hover:underline"
+                            >
+                              View all {incidentRelationships.length} in Evidence
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     {[
                       ["Downstream", downstream, impact.downstream.distance],
                       ["Upstream", upstream, impact.upstream.distance],
@@ -2298,9 +3545,12 @@ export function MapView() {
                           </button>
                           <button
                             type="button"
+                            disabled={previewActive}
                             onClick={() => {
                               setMode("objects");
-                              changeObjectTable(schema[0].name);
+                              if (selected?.itemType !== "SemanticModel") {
+                                changeObjectTable(schema[0].name);
+                              }
                             }}
                             className="text-200 font-semibold text-primary hover:underline"
                           >
@@ -2334,18 +3584,56 @@ export function MapView() {
                             {open && (
                               <div className="border-t border-border px-[10px] py-[8px]">
                                 {table.measures.map((measure) => (
-                                  <div key={measure.name} className="flex items-center gap-[7px] py-[2px] text-[11px]">
+                                  <button
+                                    key={measure.name}
+                                    type="button"
+                                    onClick={() => {
+                                      if (selected?.itemType === "SemanticModel") {
+                                        openXRayObjectInObjectLineage(
+                                          activeId,
+                                          xrayObjectKey(
+                                            "measure",
+                                            table.name,
+                                            measure.name,
+                                          ),
+                                        );
+                                      } else {
+                                        setMode("objects");
+                                        changeObjectTable(table.name);
+                                      }
+                                    }}
+                                    className="flex w-full items-center gap-[7px] py-[2px] text-left text-[11px] hover:text-primary"
+                                  >
                                     <span className="h-[6px] w-[6px] rounded-sm bg-object-measure" />
                                     <span>{measure.name}</span>
                                     <span className="ml-auto text-[9px] text-muted-foreground">measure</span>
-                                  </div>
+                                  </button>
                                 ))}
                                 {table.columns.map((column) => (
-                                  <div key={column.name} className="flex items-center gap-[7px] py-[2px] text-[11px]">
+                                  <button
+                                    key={column.name}
+                                    type="button"
+                                    onClick={() => {
+                                      if (selected?.itemType === "SemanticModel") {
+                                        openXRayObjectInObjectLineage(
+                                          activeId,
+                                          xrayObjectKey(
+                                            "column",
+                                            table.name,
+                                            column.name,
+                                          ),
+                                        );
+                                      } else {
+                                        setMode("objects");
+                                        changeObjectTable(table.name);
+                                      }
+                                    }}
+                                    className="flex w-full items-center gap-[7px] py-[2px] text-left text-[11px] hover:text-primary"
+                                  >
                                     <span className="h-[6px] w-[6px] rounded-sm bg-object-column" />
                                     <span className="min-w-0 flex-1 truncate font-mono">{column.name}</span>
                                     <span className="text-[9px] text-muted-foreground">{column.dataType}</span>
-                                  </div>
+                                  </button>
                                 ))}
                               </div>
                             )}
@@ -2452,8 +3740,13 @@ export function MapView() {
           )}
         </aside>
           </Tabs.Root>
+          )}
         </ResizableInspector>
+        </>
+        )}
       </div>
+      </Tabs.Content>
+      </Tabs.Root>
       {metadataReportObject ? (
         <MetadataObjectImpactDialog
           data={data}
@@ -2466,6 +3759,7 @@ export function MapView() {
           data={data}
           itemId={reportItemId}
           object={reportObject}
+          external={reportExternal}
           open={impactReportOpen}
           onClose={() => setImpactReportOpen(false)}
         />

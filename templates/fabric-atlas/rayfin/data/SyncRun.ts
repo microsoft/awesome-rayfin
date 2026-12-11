@@ -1,5 +1,5 @@
 import { entity, authenticated, uuid, text, set, int, date } from '@microsoft/rayfin-core';
-import { SYNC_WRITER_SUBJECT } from './sync-policy.js';
+import { syncWriterEmailPolicy, syncWriterPolicy } from './sync-policy.js';
 
 export type SyncStatus = 'running' | 'completed' | 'failed';
 
@@ -10,10 +10,10 @@ export type SyncStatus = 'running' | 'completed' | 'failed';
 @entity()
 @authenticated('read')
 @authenticated('delete', {
-  policy: (claims) => claims.sub.eq(SYNC_WRITER_SUBJECT),
+  policy: (claims) => syncWriterPolicy(claims),
 })
 @authenticated('update', {
-  policy: (claims) => claims.sub.eq(SYNC_WRITER_SUBJECT),
+  policy: (claims) => syncWriterPolicy(claims),
   include: [
     'finishedAt',
     'status',
@@ -26,9 +26,7 @@ export type SyncStatus = 'running' | 'completed' | 'failed';
 })
 @authenticated('create', {
   policy: (claims, item) =>
-    claims.email
-      .eq(item.writerEmail)
-      .and(claims.sub.eq(SYNC_WRITER_SUBJECT)),
+    syncWriterEmailPolicy(claims, item.writerEmail),
 })
 export class SyncRun {
   @uuid() id!: string;
@@ -44,5 +42,5 @@ export class SyncRun {
   @text({ max: 80, optional: true }) failureCode?: string;
   @text({ max: 500, optional: true }) failureMessage?: string;
   @text({ max: 160, optional: true }) triggeredBy?: string;
-  @text({ max: 500, optional: true }) summary?: string;
+  @text({ max: 2000, optional: true }) summary?: string;
 }

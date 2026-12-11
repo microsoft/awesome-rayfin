@@ -3,10 +3,15 @@ import type {
   AtlasNavigation,
   GovernanceSection,
   Tab,
+  WorkspaceSection,
 } from "./navigation";
+import { isWorkspaceSection } from "./navigation";
 import type { SavedViewFilters } from "./saved-views";
 import { ITEM_TYPES } from "./model";
+import { PRINCIPAL_TYPE_FILTERS, ROLE_FILTERS } from "./access-filters";
+import { CATALOG_FACETS, facetSelectionFromFilters, facetSelectionToFilters } from "./catalog-facets";
 import { ASSET_OBJECT_KINDS } from "./catalog-objects";
+import { xrayObjectKey } from "./semantic-xray";
 
 interface AtlasLocation {
   hash: string;
@@ -17,12 +22,16 @@ interface AtlasLocation {
 const TABS = new Set<Tab>([
   "overview",
   "map",
+  "external",
   "catalog",
   "assets",
   "governance",
   "access",
+  "connections",
   "jobs",
   "workspace",
+  "mcp",
+  "scout",
   "about",
 ]);
 
@@ -34,17 +43,26 @@ const KNOWN_KEYS = new Set([
   "health",
   "impact",
   "table",
+  "tables",
+  "object",
+  "dax",
   "source",
   "objectKind",
   "inspector",
+  "view",
+  "preview",
+  "expand",
 ]);
 const KNOWN_PREFIXES = [
   "catalog.",
   "assets.",
   "governance.",
   "access.",
+  "connections.",
   "jobs.",
   "workspace.",
+  "tm.",
+  "xray.",
 ];
 const ASSET_KINDS = new Set<string>(ASSET_OBJECT_KINDS);
 const GOVERNANCE_SECTIONS = new Set([
@@ -53,6 +71,8 @@ const GOVERNANCE_SECTIONS = new Set([
   "history",
   "coverage",
   "posture",
+  "policies-ai",
+  "tenant-settings",
 ]);
 const GOVERNANCE_SEVERITIES = new Set([
   "all",
@@ -67,6 +87,7 @@ const GOVERNANCE_CATEGORIES = new Set([
   "metadata",
   "operations",
   "lineage",
+  "connections",
 ]);
 const CHANGE_DOMAINS = new Set([
   "all",
@@ -102,6 +123,8 @@ const ACCESS_RISKS = new Set([
   "admin",
   "resolution",
 ]);
+const CONNECTION_SECTIONS = new Set(["inventory", "ownership", "readiness", "changes"]);
+const CONNECTION_SCOPES = new Set(["used", "tenant"]);
 const JOB_STATUSES = new Set([
   "all",
   "completed",
@@ -109,7 +132,6 @@ const JOB_STATUSES = new Set([
   "running",
   "cancelled",
 ]);
-const WORKSPACE_SECTIONS = new Set(["configuration", "notes"]);
 const POSTURE_PILLARS = new Set([
   "documentation",
   "ownership",
@@ -155,12 +177,14 @@ function filters(
 
 function parseTab(hash: string): {
   tab: Tab;
-  legacySection?: "configuration" | "notes" | "coverage";
+  legacySection?: WorkspaceSection | "coverage";
 } {
   const raw = hash.replace(/^#/, "").split("?")[0];
   if (raw === "config") return { tab: "workspace", legacySection: "configuration" };
   if (raw === "comments") return { tab: "workspace", legacySection: "notes" };
   if (raw === "sensitivity") return { tab: "governance", legacySection: "coverage" };
+  // The experimental second lineage page folds into the single map.
+  if (raw === "map-beta") return { tab: "map" };
   const tab = raw as Tab;
   return { tab: TABS.has(tab) ? tab : "overview" };
 }
@@ -172,18 +196,27 @@ export function parseAtlasLocation(
   const { tab, legacySection } = parseTab(location.hash);
 
   if (tab === "map") {
-    const hasMapState = [
-      "lineage",
-      "item",
-      "q",
-      "type",
-      "health",
-      "impact",
-      "table",
-      "source",
-      "objectKind",
-      "inspector",
-    ].some((key) => params.has(key));
+    const hasMapState =
+      location.hash.replace(/^#/, "").split("?")[0] === "map-beta" ||
+      [
+        "lineage",
+        "item",
+        "q",
+        "type",
+        "health",
+        "impact",
+        "table",
+        "tables",
+        "object",
+        "dax",
+        "source",
+        "objectKind",
+        "inspector",
+        "view",
+        "preview",
+        "expand",
+      ].some((key) => params.has(key)) ||
+      [...params.keys()].some((key) => key.startsWith("tm.") || key.startsWith("xray."));
     return {
       tab,
       focus: hasMapState
@@ -192,12 +225,14 @@ export function parseAtlasLocation(
     };
   }
   if (tab === "catalog") {
-    return {
-      tab,
-      focus: request({
-        itemId: value(params, "catalog.item"),
-        query: value(params, "catalog.q"),
-        filters: filters([
+    const facetFilters = facetSelectionToFilters(
+      facetSelectionFromFilters(
+        Object.fromEntries(
+          CATALOG_FACETS.map((facet) => [`facet.${facet}`, params.getAll(`catalog.${facet}`)]),
+        ),
+      ),
+    );
+    const baseFilters = filters([
           [
             "type",
             allowed(
@@ -210,7 +245,16 @@ export function parseAtlasLocation(
             "posturePillar",
             allowed(params, "catalog.posture", POSTURE_PILLARS),
           ],
-        ]),
+        ]);
+    return {
+      tab,
+      focus: request({
+        itemId: value(params, "catalog.item"),
+        query: value(params, "catalog.q"),
+        filters:
+          baseFilters || Object.keys(facetFilters).length
+            ? { ...baseFilters, ...facetFilters }
+            : undefined,
       }),
     };
   }
@@ -283,6 +327,8 @@ export function parseAtlasLocation(
           ],
           ["currentSnapshotId", value(params, "governance.current")],
           ["previousSnapshotId", value(params, "governance.baseline")],
+          ["fabricDomain", value(params, "governance.fabricDomain")],
+          ["mine", params.get("governance.mine") === "1" ? "true" : undefined],
         ]),
       }),
     };
@@ -303,6 +349,22 @@ export function parseAtlasLocation(
           ],
           ["origin", allowed(params, "access.origin", ACCESS_ORIGINS)],
           ["risk", allowed(params, "access.risk", ACCESS_RISKS)],
+          ["principalType", allowed(params, "access.type", new Set(PRINCIPAL_TYPE_FILTERS))],
+          ["role", allowed(params, "access.role", new Set(ROLE_FILTERS))],
+        ]),
+      }),
+    };
+  }
+  if (tab === "connections") {
+    return {
+      tab,
+      focus: request({
+        query: value(params, "connections.q"),
+        filters: filters([
+          ["section", allowed(params, "connections.section", CONNECTION_SECTIONS)],
+          ["scope", allowed(params, "connections.scope", CONNECTION_SCOPES)],
+          ["search", value(params, "connections.q")],
+          ["connection", value(params, "connections.id")],
         ]),
       }),
     };
@@ -322,22 +384,17 @@ export function parseAtlasLocation(
     };
   }
   if (tab === "workspace") {
+    const section = value(params, "workspace.section");
     return {
       tab,
       focus: request({
         itemId: value(params, "workspace.item"),
         commentId: value(params, "workspace.comment"),
-        workspaceSection:
-          legacySection === "notes" || legacySection === "configuration"
-            ? legacySection
-            : (allowed(
-                params,
-                "workspace.section",
-                WORKSPACE_SECTIONS,
-              ) as
-                | "configuration"
-                | "notes"
-                | undefined),
+        workspaceSection: isWorkspaceSection(legacySection)
+          ? legacySection
+          : isWorkspaceSection(section)
+            ? section
+            : undefined,
       }),
     };
   }
@@ -377,11 +434,43 @@ export function urlForNavigation(
   }
   const focus = navigation.focus;
 
-  if (navigation.tab === "catalog") {
+  if (navigation.tab === "map") {
+    set(params, "item", focus?.itemId);
+    if (filterValue(focus, "impact") === "focused") {
+      params.set("impact", "focused");
+    }
+    if (
+      focus?.itemId &&
+      focus.tableName &&
+      focus.objectName &&
+      (focus.objectKind === "measure" || focus.objectKind === "column")
+    ) {
+      const objectKey = xrayObjectKey(
+        focus.objectKind,
+        focus.tableName,
+        focus.objectName,
+      );
+      params.set("lineage", "objects");
+      params.set("object", objectKey);
+      params.set(
+        "tables",
+        encodeURIComponent(focus.tableName.toLowerCase()),
+      );
+      if (filterValue(focus, "view") === "xray") {
+        params.set("view", "xray");
+        params.set("xray.model", focus.itemId);
+        params.set("xray.object", objectKey);
+      }
+    }
+  } else if (navigation.tab === "catalog") {
     set(params, "catalog.q", focus?.query ?? filterValue(focus, "search"));
     set(params, "catalog.type", filterValue(focus, "type"));
     set(params, "catalog.posture", filterValue(focus, "posturePillar"));
     set(params, "catalog.item", focus?.itemId);
+    const facetSelection = facetSelectionFromFilters(focus?.filters);
+    for (const facet of CATALOG_FACETS) {
+      for (const facetValue of facetSelection[facet] ?? []) params.append(`catalog.${facet}`, facetValue);
+    }
   } else if (navigation.tab === "assets") {
     set(params, "assets.q", focus?.query);
     set(params, "assets.kind", filterValue(focus, "kind"));
@@ -403,6 +492,10 @@ export function urlForNavigation(
     set(params, "governance.domain", filterValue(focus, "domain"));
     set(params, "governance.metric", filterValue(focus, "metric"));
     set(params, "governance.pillar", filterValue(focus, "pillar"));
+    set(params, "governance.fabricDomain", filterValue(focus, "fabricDomain"));
+    if (focus?.filters?.mine === true || focus?.filters?.mine === "true") {
+      params.set("governance.mine", "1");
+    }
     set(
       params,
       "governance.current",
@@ -419,8 +512,15 @@ export function urlForNavigation(
     set(params, "access.level", filterValue(focus, "accessLevel"));
     set(params, "access.origin", filterValue(focus, "origin"));
     set(params, "access.risk", filterValue(focus, "risk"));
+    set(params, "access.type", filterValue(focus, "principalType"));
+    set(params, "access.role", filterValue(focus, "role"));
     set(params, "access.item", focus?.itemId);
     set(params, "access.principal", focus?.principalId);
+  } else if (navigation.tab === "connections") {
+    set(params, "connections.section", filterValue(focus, "section"));
+    set(params, "connections.scope", filterValue(focus, "scope"));
+    set(params, "connections.q", focus?.query ?? filterValue(focus, "search"));
+    set(params, "connections.id", filterValue(focus, "connection"));
   } else if (navigation.tab === "jobs") {
     set(params, "jobs.q", focus?.query ?? filterValue(focus, "search"));
     set(params, "jobs.status", filterValue(focus, "status"));

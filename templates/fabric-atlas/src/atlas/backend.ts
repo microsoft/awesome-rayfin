@@ -14,7 +14,11 @@
 // Every backend call is wired defensively so a missing/misconfigured backend
 // never breaks the UI — see docs/architecture.md for the full flow.
 
-import { ATLAS_CONFIG } from "./config";
+import { parseGovernanceEvidence, type GovernanceEvidence } from "./governance-evidence";
+import { parseGovernanceSummary, summarizeGovernance } from "./domain-governance";
+import { buildGovernanceFindings } from "./governance";
+import { buildNewCriticalCard, invokeTeamsNotify, newCriticalFindings } from "./teams-notify";
+import { ATLAS_CONFIG, configuredSyncWriters } from "./config";
 import {
   invokeSyncAll,
   mapSyncToAtlas,
@@ -23,7 +27,25 @@ import {
   toItemType,
   type SyncIdentity,
 } from "./live-sync";
+import {
+  ITEM_RELATIONS_EVIDENCE_ENTITY,
+  persistItemRelationsEvidence,
+  type ItemRelationsEvidenceApi,
+} from "./item-relations-evidence-store";
+import {
+  OPERATIONAL_INCIDENT_ENTITY,
+  persistOperationalIncidents,
+  type OperationalIncidentApi,
+} from "./operational-incident-store";
+import {
+  collectBrowserWorkspace,
+  pythonCollectorRollbackEnabled,
+  type ItemRelationsCollection,
+} from "./browser-collector-sync";
 import { normalizeLineageEdges } from "./lineage";
+import { measureDiagnostic } from "./diagnostics";
+import type { WorkspaceProvenanceEvidence } from "./connections";
+import type { PersistedWorkspaceSyncStatus } from "./workspace-sync";
 import { DEPLOYMENT_ID } from "./release";
 import {
   buildAtlasHistory,
@@ -43,6 +65,7 @@ import type {
   Job,
   ModelTableSchema,
   Principal,
+  SemanticModelEvidence,
   WorkspaceInfo,
 } from "./model";
 import {
@@ -55,6 +78,7 @@ export type SyncProgressReporter = (progress: number, stage: string) => void;
 
 type Row = Record<string, unknown>;
 const SNAPSHOT_WRITE_BATCH_SIZE = 8;
+const SNAPSHOT_WRITE_RETRY_DELAYS_MS = [1_000, 3_000, 8_000];
 const SYNC_RUN_UPDATE_RETRY_DELAYS_MS = [0, 100, 400];
 const PERSISTED_TEXT_LIMITS = {
   reference: {
@@ -64,6 +88,7 @@ const PERSISTED_TEXT_LIMITS = {
     displayName: 200,
     capacity: 120,
     region: 120,
+    fabricDomainId: 64,
   },
   item: {
     displayName: 200,
@@ -105,7 +130,7 @@ const PERSISTED_TEXT_LIMITS = {
   },
   syncRun: {
     triggeredBy: 160,
-    summary: 500,
+    summary: 2000,
   },
 } as const;
 const PERSISTED_TRUNCATION_MARKER = " [truncated]";
@@ -205,6 +230,129 @@ function assertSyncActive(signal?: AbortSignal): void {
   }
 }
 
+function snapshotWriteErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isRetryableSnapshotWriteError(error: unknown): boolean {
+  const status = Number(
+    (error as { status?: unknown } | null)?.status,
+  );
+  return (
+    [408, 429, 500, 502, 503, 504].includes(status) ||
+    /GraphQL errors:\s*Internal server error/i.test(
+      snapshotWriteErrorMessage(error),
+    ) ||
+    /Request timed out after \d+ms/i.test(
+      snapshotWriteErrorMessage(error),
+    ) ||
+    /HTTP (?:Error )?(?:408|429|5\d\d)\b/i.test(
+      snapshotWriteErrorMessage(error),
+    )
+  );
+}
+
+async function snapshotWriteDelay(
+  milliseconds: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!milliseconds) return;
+  assertSyncActive(signal);
+  await new Promise<void>((resolve, reject) => {
+    const finish = () => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    };
+    const timeout = setTimeout(finish, milliseconds);
+    const abort = () => {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      reject(new SyncCancelledError("Synchronization cancelled."));
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function snapshotRowExists(
+  api: EntityApi,
+  id: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  assertSyncActive(signal);
+  try {
+    const rows = await readWithRetry(api, ["id"], {
+      id: { eq: id },
+    });
+    assertSyncActive(signal);
+    return rows.some(
+      (row) =>
+        String(row.id ?? "").toLowerCase() === id.toLowerCase(),
+    );
+  } catch {
+    assertSyncActive(signal);
+    return false;
+  }
+}
+
+async function recoverSnapshotRow(
+  entity: string,
+  api: EntityApi,
+  row: Row,
+  initialError: unknown,
+  signal?: AbortSignal,
+): Promise<void> {
+  const id = String(row.id ?? "");
+  let lastError = initialError;
+  for (let attempt = 0; attempt < SNAPSHOT_WRITE_RETRY_DELAYS_MS.length; attempt += 1) {
+    assertSyncActive(signal);
+    await snapshotWriteDelay(
+      SNAPSHOT_WRITE_RETRY_DELAYS_MS[attempt],
+      signal,
+    );
+    if (id && (await snapshotRowExists(api, id, signal))) {
+      return;
+    }
+    try {
+      await api.create(row);
+      return;
+    } catch (error) {
+      assertSyncActive(signal);
+      lastError = error;
+      if (id && (await snapshotRowExists(api, id, signal))) return;
+      if (!isRetryableSnapshotWriteError(error)) throw error;
+      if (attempt + 1 < SNAPSHOT_WRITE_RETRY_DELAYS_MS.length) {
+        console.warn(
+          "[atlas] retrying transient snapshot mutation",
+          entity,
+          attempt + 1,
+        );
+      }
+    }
+  }
+  if (id && (await snapshotRowExists(api, id, signal))) return;
+  throw new Error(
+    `${entity} snapshot write failed after retries: ${snapshotWriteErrorMessage(lastError)}`,
+    { cause: lastError },
+  );
+}
+
+async function createSnapshotRow(
+  entity: string,
+  api: EntityApi,
+  row: Row,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await api.create(row);
+  } catch (error) {
+    assertSyncActive(signal);
+    const id = String(row.id ?? "");
+    if (id && (await snapshotRowExists(api, id, signal))) return;
+    if (!isRetryableSnapshotWriteError(error)) throw error;
+    await recoverSnapshotRow(entity, api, row, error, signal);
+  }
+}
+
 interface EntityQuery {
   where: (filter: Row) => EntityQuery;
   first: (count: number) => EntityQuery;
@@ -230,10 +378,12 @@ const ENTITY_FIELDS: Record<string, readonly string[]> = {
     "writerEmail",
     "deploymentId",
     "syncSectionsJson",
+    "governanceSummaryJson",
     "fabricId",
     "displayName",
     "capacity",
     "region",
+    "fabricDomainId",
     "itemCount",
     "edgeCount",
     "principalCount",
@@ -374,8 +524,9 @@ async function dataApi(): Promise<Record<string, EntityApi>> {
   return getRayfinClient().data as unknown as Record<string, EntityApi>;
 }
 
-function workspaceId(): string {
+function workspaceId(explicitWorkspaceId?: string): string {
   return (
+    explicitWorkspaceId ??
     (window as unknown as { __atlasWorkspaceId?: string }).__atlasWorkspaceId ??
     ATLAS_CONFIG.workspaceId
   );
@@ -396,6 +547,8 @@ interface SyncAttempt {
   startedAt: Date;
   data: Record<string, EntityApi>;
   user: SyncIdentity;
+  collectorSummary?: string;
+  itemRelationsCollection?: ItemRelationsCollection;
 }
 
 function textOrFallback(value: unknown, fallback: string): string {
@@ -404,18 +557,16 @@ function textOrFallback(value: unknown, fallback: string): string {
 }
 
 function requireSyncWriter(user: SyncIdentity): string {
-  const expectedSubject = ATLAS_CONFIG.syncAdminSubject.trim();
   const actualSubject = user.id?.trim() ?? "";
-  if (
-    !expectedSubject ||
-    !actualSubject ||
-    actualSubject !== expectedSubject
-  ) {
+  const writer = configuredSyncWriters().find(
+    (candidate) => candidate.subject === actualSubject,
+  );
+  if (!actualSubject || !writer) {
     throw new Error(
       "Only the configured Atlas sync administrator can publish workspace snapshots.",
     );
   }
-  const writerEmail = ATLAS_CONFIG.syncAdminEmail.trim().toLowerCase();
+  const writerEmail = writer.email;
   if (!writerEmail || writerEmail.length > 160) {
     throw new Error(
       "The configured Atlas sync administrator email is invalid.",
@@ -424,12 +575,15 @@ function requireSyncWriter(user: SyncIdentity): string {
   return writerEmail;
 }
 
-async function startSyncAttempt(user: SyncIdentity): Promise<SyncAttempt> {
+async function startSyncAttempt(
+  user: SyncIdentity,
+  targetWorkspaceId?: string,
+): Promise<SyncAttempt> {
   const attempt: SyncAttempt = {
     id: crypto.randomUUID(),
     snapshotId: crypto.randomUUID(),
     workspaceId: requiredExactPersistedText(
-      workspaceId(),
+      workspaceId(targetWorkspaceId),
       PERSISTED_TEXT_LIMITS.reference.fabricId,
       "Workspace ID",
     ),
@@ -505,6 +659,7 @@ async function updateSyncAttempt(
 export async function persistComment(
   isPreview: boolean,
   comment: Comment,
+  targetWorkspaceId?: string,
 ): Promise<void> {
   if (isPreview) return;
   if (
@@ -518,7 +673,7 @@ export async function persistComment(
   }
   const data = await dataApi();
   await data.Comment.create({
-    workspace_id: workspaceId(),
+    workspace_id: workspaceId(targetWorkspaceId),
     itemFabricId: comment.itemFabricId,
     authorId: comment.authorId,
     authorName: comment.authorEmail,
@@ -540,6 +695,7 @@ export async function runFabricSync(
   user: SyncIdentity,
   reportProgress?: SyncProgressReporter,
   signal?: AbortSignal,
+  targetWorkspaceId?: string,
 ): Promise<AtlasData | null> {
   if (isPreview) {
     reportProgress?.(15, "Preparing preview sync");
@@ -550,24 +706,47 @@ export async function runFabricSync(
     return null;
   }
   assertSyncActive(signal);
-  const attempt = await startSyncAttempt(user);
+  const attempt = await startSyncAttempt(user, targetWorkspaceId);
   try {
-    const raw = await invokeSyncAll(
-      attempt.workspaceId,
-      user,
-      reportProgress,
-      signal,
-      attempt.id,
-    );
+    let raw: Awaited<ReturnType<typeof invokeSyncAll>>;
+    if (!pythonCollectorRollbackEnabled()) {
+      const collected = await measureDiagnostic(
+        "atlas.sync.collect",
+        () =>
+          collectBrowserWorkspace(
+            attempt.workspaceId,
+            user,
+            attempt.id,
+            reportProgress,
+            signal,
+          ),
+      );
+      raw = collected.raw;
+      attempt.collectorSummary = collected.summary;
+      attempt.itemRelationsCollection = collected.itemRelationsCollection;
+    } else {
+      raw = await invokeSyncAll(
+        attempt.workspaceId,
+        user,
+        reportProgress,
+        signal,
+        attempt.id,
+      );
+      attempt.collectorSummary = "Collectors: explicit Python rollback";
+    }
     reportProgress?.(62, "Workspace metadata complete");
     const atlas = mapSyncToAtlas(raw, WS_FALLBACK);
     reportProgress?.(66, "Building the governance catalog");
     reportProgress?.(69, "Preserving team notes");
-    const persisted = await persistSync(
-      atlas,
-      reportProgress,
-      attempt,
-      signal,
+    const persisted = await measureDiagnostic(
+      "atlas.sync.persist",
+      () =>
+        persistSync(
+          atlas,
+          reportProgress,
+          attempt,
+          signal,
+        ),
     );
     reportProgress?.(100, "Sync complete");
     return persisted;
@@ -584,6 +763,125 @@ export async function runFabricSync(
       console.warn("[atlas] failed to record sync failure", attemptError);
     }
     throw error;
+  }
+}
+
+/**
+ * Stores Item Relations (Beta) evidence after the snapshot marker is visible.
+ * It never throws: Preview evidence must not fail an authoritative sync.
+ */
+async function persistItemRelationsCollection(
+  attempt: SyncAttempt,
+  atlas: AtlasData,
+): Promise<void> {
+  const collection = attempt.itemRelationsCollection;
+  const api = attempt.data[ITEM_RELATIONS_EVIDENCE_ENTITY] as unknown as
+    | ItemRelationsEvidenceApi
+    | undefined;
+  if (!collection) return;
+  if (!api?.select || !api.create || !api.delete) {
+    console.warn("[atlas] Item Relations evidence entity is not deployed");
+    return;
+  }
+  try {
+    const result = await persistItemRelationsEvidence(
+      {
+        workspaceId: attempt.workspaceId,
+        snapshotId: attempt.snapshotId,
+        correlationId: attempt.id,
+        writerEmail: attempt.writerEmail,
+        collection,
+        snapshot: {
+          items: atlas.items,
+          edges: atlas.edges,
+          workspaceName: atlas.workspace.displayName,
+        },
+      },
+      api,
+    );
+    if (result.status === "skipped") {
+      console.warn("[atlas] Item Relations evidence not stored", result.reason);
+    }
+  } catch (error) {
+    console.warn("[atlas] Item Relations evidence storage failed", {
+      type: error instanceof Error ? error.name : "unknown",
+    });
+  }
+}
+
+/**
+ * Records observed incidents of the snapshot that was just published. It never
+ * throws: incident evidence is derived and optional, so a missing entity or a
+ * failed write must not fail the authoritative synchronization.
+ */
+/** One Teams card per sync, only for critical findings absent from the previous snapshot. */
+async function notifyNewCriticalFindings(attempt: SyncAttempt, atlas: AtlasData): Promise<void> {
+  try {
+    const markers = trustedMarkers(
+      await readTrustedWorkspaceMarkers(readerFor(attempt.data), attempt.workspaceId),
+      attempt.workspaceId,
+    );
+    const previous = markers.find((marker) => !sameText(String(marker.snapshotId), attempt.snapshotId));
+    const fresh = newCriticalFindings(buildGovernanceFindings(atlas), previous?.governanceSummaryJson);
+    if (!fresh.length) return;
+    const result = await invokeTeamsNotify(
+      buildNewCriticalCard(atlas, fresh, typeof window === "undefined" ? undefined : window.location.origin),
+    );
+    if (result.status !== "sent" && result.status !== "not-configured") {
+      console.warn("[atlas] Teams notification not delivered", { status: result.status });
+    }
+  } catch (error) {
+    console.warn("[atlas] Teams notification failed", {
+      type: error instanceof Error ? error.name : "unknown",
+    });
+  }
+}
+
+async function persistSnapshotIncidents(
+  attempt: SyncAttempt,
+  atlas: AtlasData,
+  syncedAt: Date,
+): Promise<void> {
+  const api = attempt.data[OPERATIONAL_INCIDENT_ENTITY] as unknown as
+    | OperationalIncidentApi
+    | undefined;
+  if (!api?.select || !api.create || !api.delete) {
+    console.warn("[atlas] OperationalIncident entity is not deployed");
+    return;
+  }
+  try {
+    const markers = trustedMarkers(
+      await readTrustedWorkspaceMarkers(
+        readerFor(attempt.data),
+        attempt.workspaceId,
+      ),
+      attempt.workspaceId,
+    );
+    const previousSnapshotId = markers
+      .map((marker) => String(marker.snapshotId))
+      .find((snapshotId) => !sameText(snapshotId, attempt.snapshotId));
+    const result = await persistOperationalIncidents(
+      {
+        workspaceId: attempt.workspaceId,
+        snapshotId: attempt.snapshotId,
+        writerEmail: attempt.writerEmail,
+        observedAt: syncedAt.toISOString(),
+        data: atlas,
+        previousSnapshotId,
+      },
+      api,
+    );
+    if (result.skipped || result.truncated || result.retentionWarning) {
+      console.warn("[atlas] operational incidents partially stored", {
+        skipped: result.skipped,
+        truncated: result.truncated,
+        retentionWarning: !!result.retentionWarning,
+      });
+    }
+  } catch (error) {
+    console.warn("[atlas] operational incident storage failed", {
+      type: error instanceof Error ? error.name : "unknown",
+    });
   }
 }
 
@@ -612,20 +910,46 @@ async function persistSync(
       assertSyncActive(signal);
       const payloads = rows
         .slice(offset, offset + SNAPSHOT_WRITE_BATCH_SIZE)
-        .map((row) => ({
-          workspace_id: wid,
-          snapshotId,
-          writerEmail,
-          ...row,
-        }));
+        .map((row) => {
+          const id =
+            typeof row.id === "string" && row.id
+              ? row.id
+              : crypto.randomUUID();
+          return {
+            workspace_id: wid,
+            snapshotId,
+            writerEmail,
+            ...row,
+            id,
+          };
+        });
       const results = await Promise.allSettled(
         payloads.map((row) => data[entity].create(row)),
       );
-      const failure = results.find(
-        (result): result is PromiseRejectedResult =>
-          result.status === "rejected",
-      );
-      if (failure) throw failure.reason;
+      const retryRows: Array<{ row: Row; error: unknown }> = [];
+      for (let index = 0; index < results.length; index += 1) {
+        const result = results[index];
+        if (result.status === "fulfilled") continue;
+        assertSyncActive(signal);
+        const row = payloads[index];
+        const id = String(row.id ?? "");
+        if (id && (await snapshotRowExists(data[entity], id, signal))) {
+          continue;
+        }
+        if (!isRetryableSnapshotWriteError(result.reason)) {
+          throw result.reason;
+        }
+        retryRows.push({ row, error: result.reason });
+      }
+      for (const retry of retryRows) {
+        await recoverSnapshotRow(
+          entity,
+          data[entity],
+          retry.row,
+          retry.error,
+          signal,
+        );
+      }
       assertSyncActive(signal);
     }
   };
@@ -925,6 +1249,47 @@ async function persistSync(
   if (objectEdgeRows.length) {
     await insertAll("ConfigEntry", objectEdgeRows);
   }
+  const semanticModelEvidenceRows: Row[] = [];
+  for (const [itemId, evidence] of Object.entries(
+    atlas.semanticModelEvidence ?? {},
+  )) {
+    const serialized = JSON.stringify(evidence);
+    const chunks = serialized.match(/[\s\S]{1,1960}/g) ?? [""];
+    for (let part = 0; part < chunks.length; part += 1) {
+      semanticModelEvidenceRows.push({
+        itemFabricId: requiredExactPersistedText(
+          itemId,
+          PERSISTED_TEXT_LIMITS.reference.fabricId,
+          "Semantic model evidence item ID",
+        ),
+        section: "__semantic_model_evidence__",
+        label: "model",
+        value: `v1:${String(part + 1).padStart(4, "0")}:${String(chunks.length).padStart(4, "0")}:${chunks[part]}`,
+      });
+    }
+  }
+  if (semanticModelEvidenceRows.length) {
+    await insertAll("ConfigEntry", semanticModelEvidenceRows);
+  }
+  const governanceEvidenceRows: Row[] = [];
+  if (atlas.governanceEvidence) {
+    const chunks = JSON.stringify(atlas.governanceEvidence).match(/[\s\S]{1,1960}/g) ?? [];
+    for (let part = 0; part < chunks.length; part += 1) {
+      governanceEvidenceRows.push({
+        itemFabricId: requiredExactPersistedText(
+          atlas.workspace.fabricId,
+          PERSISTED_TEXT_LIMITS.reference.fabricId,
+          "Governance evidence workspace ID",
+        ),
+        section: "__governance_evidence__",
+        label: "workspace",
+        value: `v1:${String(part + 1).padStart(4, "0")}:${String(chunks.length).padStart(4, "0")}:${chunks[part]}`,
+      });
+    }
+  }
+  if (governanceEvidenceRows.length) {
+    await insertAll("ConfigEntry", governanceEvidenceRows);
+  }
 
   const snapshotSummary = summarizeSnapshot(
     snapshotFromData(atlas, snapshotId, syncedAt.toISOString()),
@@ -936,6 +1301,7 @@ async function persistSync(
     syncSectionsJson: atlas.workspace.syncSections
       ? JSON.stringify(atlas.workspace.syncSections)
       : undefined,
+    governanceSummaryJson: JSON.stringify(summarizeGovernance(atlas)),
     fabricId: requiredExactPersistedText(
       atlas.workspace.fabricId,
       PERSISTED_TEXT_LIMITS.reference.fabricId,
@@ -954,13 +1320,21 @@ async function persistSync(
       atlas.workspace.region,
       PERSISTED_TEXT_LIMITS.workspace.region,
     ),
+    fabricDomainId: persistedText(
+      atlas.workspace.fabricDomainId,
+      PERSISTED_TEXT_LIMITS.workspace.fabricDomainId,
+    ),
     itemCount: atlas.items.length,
     edgeCount: atlas.edges.length,
     principalCount: atlas.principals.length,
     grantCount: atlas.grants.length,
     jobCount: atlas.jobs.length,
     configCount: atlas.config.length,
-    schemaEntryCount: schemaRows.length + objectEdgeRows.length,
+    schemaEntryCount:
+      schemaRows.length +
+      objectEdgeRows.length +
+      semanticModelEvidenceRows.length +
+      governanceEvidenceRows.length,
     summaryVersion: 1,
     healthyCount: snapshotSummary.healthyCount,
     staleCount: snapshotSummary.staleCount,
@@ -987,16 +1361,39 @@ async function persistSync(
   // marker is written. That final marker is the atomic visibility switch:
   // orphaned rows from a failed attempt are never selected by hydration.
   reportProgress?.(97, "Finalizing the workspace snapshot");
-  const syncSummary = `${atlas.items.length} items · ${atlas.edges.length} lineage edges · ${atlas.principals.length} principals · ${atlas.jobs.length} jobs`;
-  await updateSyncAttempt(
-    attempt,
-    "completed",
-    syncedAt,
-    atlas.items.length,
-    syncSummary,
-  );
+  const syncSummary = [
+    `${atlas.items.length} items · ${atlas.edges.length} lineage edges · ${atlas.principals.length} principals · ${atlas.jobs.length} jobs`,
+    attempt.collectorSummary,
+  ]
+    .filter((value): value is string => !!value)
+    .join(" · ");
   assertSyncActive(signal);
-  await data.Workspace.create(manifest);
+  await createSnapshotRow(
+    "Workspace",
+    data.Workspace,
+    { ...manifest, id: crypto.randomUUID() },
+    signal,
+  );
+  // The run lasts until the snapshot is published, not until collection ends.
+  const completedAt = new Date();
+  try {
+    await updateSyncAttempt(
+      attempt,
+      "completed",
+      completedAt,
+      atlas.items.length,
+      syncSummary,
+    );
+  } catch (error) {
+    console.warn("[atlas] published snapshot audit update deferred", error);
+  }
+  if (attempt.itemRelationsCollection) {
+    reportProgress?.(98, "Storing Item Relations evidence");
+    await persistItemRelationsCollection(attempt, atlas);
+  }
+  reportProgress?.(98, "Recording operational incidents");
+  await persistSnapshotIncidents(attempt, atlas, syncedAt);
+  await notifyNewCriticalFindings(attempt, atlas);
   reportProgress?.(99, "Applying snapshot retention");
   try {
     await pruneSnapshots(data, wid, snapshotId, writerEmail);
@@ -1015,12 +1412,12 @@ async function persistSync(
       {
         id: attempt.id,
         startedAt: attempt.startedAt.toISOString(),
-        finishedAt: syncedAt.toISOString(),
+        finishedAt: completedAt.toISOString(),
         status: "completed",
         itemsSynced: atlas.items.length,
         durationMs: Math.max(
           0,
-          syncedAt.getTime() - attempt.startedAt.getTime(),
+          completedAt.getTime() - attempt.startedAt.getTime(),
         ),
         triggeredBy: attempt.user.name,
         summary: syncSummary,
@@ -1053,7 +1450,7 @@ export async function readWithRetry(
       let cursor: string | undefined;
       const seenCursors = new Set<string>();
       while (true) {
-        let query = api.select(fields).where(filter).first(100);
+        let query = api.select(fields).where(filter).first(1_000);
         if (cursor) query = query.after(cursor);
         const page = await query.executePaginated();
         rows.push(...page.items);
@@ -1084,6 +1481,7 @@ function trustedWriterEmails(): string[] {
     ...new Set(
       [
         ATLAS_CONFIG.syncAdminEmail,
+        ATLAS_CONFIG.breakGlassSyncAdminEmail,
         ...ATLAS_CONFIG.previousSyncWriters,
       ]
         .map((email) => email.trim().toLowerCase())
@@ -1254,6 +1652,155 @@ function parseObjectEdgeRows(rows: Row[]): MetadataObjectLineageEdge[] {
   return parsed.objectEdges;
 }
 
+function parseGovernanceEvidenceRows(rows: Row[]): GovernanceEvidence | undefined {
+  if (rows.length === 0) return undefined;
+  if (rows.some((row) => String(row.label) !== "workspace")) {
+    throw new Error("snapshot contains malformed governance evidence chunks");
+  }
+  const serialized = parseChunkedValue(
+    rows.map((row) => String(row.value ?? "")),
+    "snapshot contains a malformed governance evidence chunk",
+    "snapshot contains incomplete governance evidence",
+  );
+  try {
+    return parseGovernanceEvidence(JSON.parse(serialized));
+  } catch {
+    throw new Error("snapshot contains invalid governance evidence");
+  }
+}
+
+function parseSemanticModelEvidenceRows(
+  rows: Row[],
+  itemIds: Set<string>,
+): Record<string, SemanticModelEvidence> {
+  const grouped = new Map<string, Row[]>();
+  for (const row of rows) {
+    const itemId = String(row.itemFabricId ?? "");
+    if (
+      !itemIds.has(itemId) ||
+      String(row.section) !== "__semantic_model_evidence__" ||
+      String(row.label) !== "model"
+    ) {
+      throw new Error("snapshot contains malformed semantic model evidence");
+    }
+    const values = grouped.get(itemId) ?? [];
+    values.push(row);
+    grouped.set(itemId, values);
+  }
+  const result: Record<string, SemanticModelEvidence> = {};
+  for (const [itemId, parts] of grouped) {
+    const serialized = parseChunkedValue(
+      parts.map((part) => String(part.value ?? "")),
+      "snapshot contains a malformed semantic model evidence chunk",
+      "snapshot contains incomplete semantic model evidence",
+    );
+    let value: unknown;
+    try {
+      value = JSON.parse(serialized);
+    } catch {
+      throw new Error("snapshot contains invalid semantic model evidence");
+    }
+    if (!value || Array.isArray(value) || typeof value !== "object") {
+      throw new Error("snapshot contains invalid semantic model evidence");
+    }
+    const raw = value as Record<string, unknown>;
+    if (
+      !Array.isArray(raw.relationships) ||
+      !Array.isArray(raw.dependencies) ||
+      typeof raw.expressionsOmitted !== "number" ||
+      !Number.isSafeInteger(raw.expressionsOmitted) ||
+      raw.expressionsOmitted < 0
+    ) {
+      throw new Error("snapshot contains invalid semantic model evidence");
+    }
+    const relationships = raw.relationships.map(
+      (entry): SemanticModelEvidence["relationships"][number] => {
+        if (!entry || Array.isArray(entry) || typeof entry !== "object") {
+          throw new Error(
+            "snapshot contains invalid semantic model relationship",
+          );
+        }
+        const relationship = entry as Record<string, unknown>;
+        const name = realText(relationship.name);
+        const fromTable = realText(relationship.fromTable);
+        const fromColumn = realText(relationship.fromColumn);
+        const toTable = realText(relationship.toTable);
+        const toColumn = realText(relationship.toColumn);
+        if (
+          !name ||
+          !fromTable ||
+          !fromColumn ||
+          !toTable ||
+          !toColumn ||
+          (relationship.isActive !== undefined &&
+            typeof relationship.isActive !== "boolean")
+        ) {
+          throw new Error(
+            "snapshot contains invalid semantic model relationship",
+          );
+        }
+        return {
+          name,
+          fromTable,
+          fromColumn,
+          toTable,
+          toColumn,
+          ...(relationship.isActive === undefined
+            ? {}
+            : { isActive: relationship.isActive }),
+        };
+      },
+    );
+    const dependencies = raw.dependencies.map(
+      (entry): SemanticModelEvidence["dependencies"][number] => {
+        if (!entry || Array.isArray(entry) || typeof entry !== "object") {
+          throw new Error(
+            "snapshot contains invalid semantic model dependency",
+          );
+        }
+        const dependency = entry as Record<string, unknown>;
+        const table = realText(dependency.table);
+        const object = realText(dependency.object);
+        const referencedTable = realText(dependency.referencedTable);
+        const referencedObject = realText(dependency.referencedObject);
+        const objectType = dependency.objectType;
+        const referencedObjectType = dependency.referencedObjectType;
+        const source = dependency.source;
+        if (
+          !table ||
+          !object ||
+          !referencedTable ||
+          !referencedObject ||
+          (objectType !== "column" && objectType !== "measure") ||
+          (referencedObjectType !== "column" &&
+            referencedObjectType !== "measure") ||
+          (source !== "static-qualified-reference" &&
+            source !== "static-unique-measure-reference")
+        ) {
+          throw new Error(
+            "snapshot contains invalid semantic model dependency",
+          );
+        }
+        return {
+          table,
+          object,
+          objectType,
+          referencedTable,
+          referencedObject,
+          referencedObjectType,
+          source,
+        };
+      },
+    );
+    result[itemId] = {
+      relationships,
+      dependencies,
+      expressionsOmitted: raw.expressionsOmitted,
+    };
+  }
+  return result;
+}
+
 type ReadEntity = (entity: string, filter: Row) => Promise<Row[]>;
 
 interface SnapshotRows {
@@ -1265,6 +1812,8 @@ interface SnapshotRows {
   regularConfigRows: Row[];
   schemaRows: Row[];
   objectEdgeRows: Row[];
+  semanticModelEvidenceRows: Row[];
+  governanceEvidenceRows: Row[];
   syncRows: Row[];
 }
 
@@ -1504,13 +2053,21 @@ async function readSnapshotRows(
     regularConfigRows: configRows.filter(
       (row) =>
         String(row.section) !== "__schema__" &&
-        String(row.section) !== "__object_edges__",
+        String(row.section) !== "__object_edges__" &&
+        String(row.section) !== "__semantic_model_evidence__" &&
+        String(row.section) !== "__governance_evidence__",
     ),
     schemaRows: configRows.filter(
       (row) => String(row.section) === "__schema__",
     ),
     objectEdgeRows: configRows.filter(
       (row) => String(row.section) === "__object_edges__",
+    ),
+    semanticModelEvidenceRows: configRows.filter(
+      (row) => String(row.section) === "__semantic_model_evidence__",
+    ),
+    governanceEvidenceRows: configRows.filter(
+      (row) => String(row.section) === "__governance_evidence__",
     ),
     syncRows: rowsForSnapshot(allSyncRows, wid, snapshotId, writerEmail),
   };
@@ -1556,7 +2113,11 @@ function catalogFromRows(
     grantCount: rows.grantRows.length,
     jobCount: rows.jobRows.length,
     configCount: rows.regularConfigRows.length,
-    schemaEntryCount: rows.schemaRows.length + rows.objectEdgeRows.length,
+    schemaEntryCount:
+      rows.schemaRows.length +
+      rows.objectEdgeRows.length +
+      rows.semanticModelEvidenceRows.length +
+      rows.governanceEvidenceRows.length,
   });
 
   const items: Item[] = rows.itemRows.map((row) => {
@@ -1706,6 +2267,11 @@ function catalogFromRows(
     }),
   );
   const objectEdges = parseObjectEdgeRows(rows.objectEdgeRows);
+  const semanticModelEvidence = parseSemanticModelEvidenceRows(
+    rows.semanticModelEvidenceRows,
+    itemIds,
+  );
+  const governanceEvidence = parseGovernanceEvidenceRows(rows.governanceEvidenceRows);
   const snapshotId = String(marker.snapshotId);
   const syncedAt = validDateIso(marker.syncedAt) ?? markerTime;
   const workspace: WorkspaceInfo = {
@@ -1713,6 +2279,7 @@ function catalogFromRows(
     displayName: textOrFallback(marker.displayName, WS_FALLBACK.displayName),
     capacity: textOrFallback(marker.capacity, WS_FALLBACK.capacity),
     region: textOrFallback(marker.region, WS_FALLBACK.region),
+    fabricDomainId: textOrFallback(marker.fabricDomainId, "") || undefined,
     deploymentId: textOrFallback(marker.deploymentId, "") || undefined,
     snapshotId,
     syncedAt,
@@ -1728,8 +2295,10 @@ function catalogFromRows(
     jobs,
     config,
     schema,
+    semanticModelEvidence,
     itemMetadata,
     objectEdges,
+    ...(governanceEvidence ? { governanceEvidence } : {}),
   };
 }
 
@@ -1832,6 +2401,8 @@ async function deleteSnapshotContent(
         ...rows.regularConfigRows,
         ...rows.schemaRows,
         ...rows.objectEdgeRows,
+        ...rows.semanticModelEvidenceRows,
+        ...rows.governanceEvidenceRows,
       ],
     ],
     ["JobRun", rows.jobRows],
@@ -1887,7 +2458,9 @@ async function cleanupOrphanSnapshots(
     })
     .sort((left, right) => left.timestamp - right.timestamp)
     .map(({ row }) => row);
-  for (const attempt of candidates.slice(0, MAX_SNAPSHOTS_PRUNED_PER_SYNC)) {
+  let cleaned = 0;
+  for (const attempt of candidates) {
+    if (cleaned >= MAX_SNAPSHOTS_PRUNED_PER_SYNC) break;
     const snapshotId = String(attempt.snapshotId);
     const attemptWriter = realText(attempt.writerEmail) ?? writerEmail;
     try {
@@ -1898,6 +2471,18 @@ async function cleanupOrphanSnapshots(
         false,
         attemptWriter,
       );
+      const rowCount =
+        rows.itemRows.length +
+        rows.edgeRows.length +
+        rows.principalRows.length +
+        rows.grantRows.length +
+        rows.jobRows.length +
+        rows.regularConfigRows.length +
+        rows.schemaRows.length +
+        rows.objectEdgeRows.length +
+        rows.semanticModelEvidenceRows.length +
+        rows.governanceEvidenceRows.length;
+      if (rowCount === 0) continue;
       await deleteSnapshotContent(
         data,
         rows,
@@ -1905,6 +2490,7 @@ async function cleanupOrphanSnapshots(
         snapshotId,
         attemptWriter,
       );
+      cleaned += 1;
     } catch (error) {
       console.warn("[atlas] orphan snapshot cleanup deferred", error);
     }
@@ -2012,10 +2598,11 @@ function commentsFromRows(rows: Row[], wid: string): Comment[] {
 
 export async function loadCommentsFromDb(
   isPreview: boolean,
+  targetWorkspaceId?: string,
 ): Promise<Comment[]> {
   if (isPreview) return [];
   const data = await dataApi();
-  const wid = workspaceId();
+  const wid = workspaceId(targetWorkspaceId);
   const read = readerFor(data);
   const rows = await read("Comment", { workspace_id: { eq: wid } });
   return commentsFromRows(rows, wid);
@@ -2042,7 +2629,163 @@ function syncRunsFromRows(rows: Row[], fallbackTime: string): AtlasData["syncRun
     .sort(
       (left, right) =>
         Date.parse(right.startedAt) - Date.parse(left.startedAt),
+    )
+    .slice(0, 10);
+}
+
+/** Named Fabric domains from a workspace snapshot's governance evidence; never throws. */
+async function readSnapshotDomains(
+  read: ReadEntity,
+  wid: string,
+  marker: Row,
+): Promise<GovernanceEvidence["domains"]["entries"] | undefined> {
+  const snapshotId = realText(marker.snapshotId);
+  const writerEmail = realText(marker.writerEmail);
+  if (!snapshotId || !writerEmail) return undefined;
+  try {
+    const rows = await read("ConfigEntry", {
+      workspace_id: { eq: wid },
+      snapshotId: { eq: snapshotId },
+      writerEmail: { eq: writerEmail },
+      section: { eq: "__governance_evidence__" },
+    });
+    const evidence = parseGovernanceEvidenceRows(
+      rowsForSnapshot(rows, wid, snapshotId, writerEmail).filter(
+        (row) => String(row.section) === "__governance_evidence__",
+      ),
     );
+    return evidence?.domains.entries.length ? evidence.domains.entries : undefined;
+  } catch (error) {
+    console.warn("[atlas] domain names unavailable", wid, error);
+    return undefined;
+  }
+}
+
+export async function loadWorkspaceSyncStatuses(
+  isPreview: boolean,
+  workspaceIds: readonly string[],
+): Promise<Record<string, PersistedWorkspaceSyncStatus>> {
+  if (isPreview) return {};
+  const ids = [...new Set(workspaceIds.map((id) => workspaceId(id)))];
+  const data = await dataApi();
+  const read = readerFor(data);
+  const entries = await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const [workspaceRows, syncRows] = await Promise.all([
+          readTrustedWorkspaceMarkers(read, id),
+          readTrustedSyncRuns(read, id),
+        ]);
+        const marker = trustedMarkers(workspaceRows, id)[0];
+        const snapshotAt = validDateIso(marker?.syncedAt);
+        const runs = syncRunsFromRows(
+          syncRows,
+          snapshotAt ?? new Date(0).toISOString(),
+        );
+        const lastRun = runs[0];
+        const domains = marker ? await readSnapshotDomains(read, id, marker) : undefined;
+        return [
+          id,
+          {
+            snapshotId: realText(marker?.snapshotId),
+            snapshotAt,
+            displayName: realText(marker?.displayName),
+            fabricDomainId: realText(marker?.fabricDomainId),
+            ...(domains?.length ? { domains } : {}),
+            governanceSummary: parseGovernanceSummary(
+              marker?.governanceSummaryJson,
+            ),
+            lastRunStatus: lastRun?.status,
+            lastRunStartedAt: lastRun?.startedAt,
+            lastRunFinishedAt: lastRun?.finishedAt,
+            lastRunError: lastRun?.failureMessage,
+          } satisfies PersistedWorkspaceSyncStatus,
+        ] as const;
+      } catch (error) {
+        console.warn("[atlas] workspace sync status unavailable", id, error);
+        return undefined;
+      }
+    }),
+  );
+  const result: Record<string, PersistedWorkspaceSyncStatus> = {};
+  for (const entry of entries) {
+    if (entry) result[entry[0]] = entry[1];
+  }
+  return result;
+}
+
+const SOURCE_PROVENANCE_SECTION = "Source provenance";
+const CONNECTION_REFERENCE = /(?:^|;\s*)connection=/i;
+
+/**
+ * Source provenance rows of the latest trusted snapshot of each workspace, with
+ * the names of the items that reference a connection and the workspace
+ * principals. Feeds the "used by synchronized items" column and the owner names
+ * of the connection inventory; a workspace that cannot be read is left out
+ * instead of failing the page.
+ */
+export async function loadConnectionUsageEvidence(
+  isPreview: boolean,
+  workspaceIds: readonly string[],
+): Promise<WorkspaceProvenanceEvidence[]> {
+  if (isPreview) return [];
+  const ids = [...new Set(workspaceIds.map((id) => workspaceId(id)))];
+  const data = await dataApi();
+  const read = readerFor(data);
+  const entries = await Promise.all(
+    ids.map(async (id): Promise<WorkspaceProvenanceEvidence | undefined> => {
+      try {
+        const marker = trustedMarkers(await readTrustedWorkspaceMarkers(read, id), id)[0];
+        const snapshotId = realText(marker?.snapshotId);
+        const writerEmail = realText(marker?.writerEmail);
+        if (!marker || !snapshotId || !writerEmail) return undefined;
+        const filter = {
+          workspace_id: { eq: id },
+          snapshotId: { eq: snapshotId },
+          writerEmail: { eq: writerEmail },
+        };
+        const config = rowsForSnapshot(
+          await read("ConfigEntry", { ...filter, section: { eq: SOURCE_PROVENANCE_SECTION } }),
+          id,
+          snapshotId,
+          writerEmail,
+        )
+          .filter((row) => String(row.section) === SOURCE_PROVENANCE_SECTION)
+          .map((row) => ({
+            itemFabricId: textOrFallback(row.itemFabricId, ""),
+            section: SOURCE_PROVENANCE_SECTION,
+            label: textOrFallback(row.label, ""),
+            value: textOrFallback(row.value, ""),
+          }));
+        const [consumers, principalRows] = await Promise.all([
+          config.some((entry) => CONNECTION_REFERENCE.test(entry.value))
+            ? read("FabricItem", filter)
+            : Promise.resolve([] as Row[]),
+          read("Principal", filter),
+        ]);
+        return {
+          workspaceId: id,
+          workspaceName: realText(marker.displayName) ?? id,
+          config,
+          items: rowsForSnapshot(consumers, id, snapshotId, writerEmail).flatMap((row) => {
+            const fabricId = realText(row.fabricId);
+            return fabricId
+              ? [{ fabricId, displayName: textOrFallback(row.displayName, fabricId), itemType: textOrFallback(row.itemType, "") }]
+              : [];
+          }),
+          principals: rowsForSnapshot(principalRows, id, snapshotId, writerEmail).flatMap((row) => {
+            const principalId = realText(row.principalId);
+            const displayName = realText(row.displayName);
+            return principalId && displayName ? [{ principalId, displayName }] : [];
+          }),
+        };
+      } catch (error) {
+        console.warn("[atlas] connection usage evidence unavailable", id, error instanceof Error ? error.name : "unknown");
+        return undefined;
+      }
+    }),
+  );
+  return entries.filter((entry): entry is WorkspaceProvenanceEvidence => !!entry);
 }
 
 /**
@@ -2050,63 +2793,72 @@ function syncRunsFromRows(rows: Row[], fallbackTime: string): AtlasData["syncRun
  * `null` in preview or when nothing has been synced yet (so the caller shows
  * the empty state), and never exposes an incomplete snapshot.
  */
-export async function loadFromDb(isPreview: boolean): Promise<AtlasData | null> {
+export async function loadFromDb(
+  isPreview: boolean,
+  targetWorkspaceId?: string,
+): Promise<AtlasData | null> {
   if (isPreview) return null;
-  try {
-    const data = await dataApi();
-    const wid = workspaceId();
-    const read = readerFor(data);
-    const workspaceRows = await readTrustedWorkspaceMarkers(read, wid);
-    let syncRows: Row[] = [];
-    try {
-      syncRows = await readTrustedSyncRuns(read, wid);
-    } catch (error) {
+  return measureDiagnostic("atlas.hydration", async () => {
+  const data = await dataApi();
+  const wid = workspaceId(targetWorkspaceId);
+  const read = readerFor(data);
+  const [workspaceRows, syncRows] = await Promise.all([
+    readTrustedWorkspaceMarkers(read, wid),
+    readTrustedSyncRuns(read, wid).catch((error) => {
       console.warn("[atlas] sync history unavailable", error);
-    }
+      return [] as Row[];
+    }),
+  ]);
 
-    for (const marker of trustedMarkers(workspaceRows, wid)) {
-      try {
-        const snapshotId = String(marker.snapshotId);
-        const markerWriter = realText(marker.writerEmail);
-        if (!markerWriter) continue;
-        const rows = await readSnapshotRows(
-          read,
-          wid,
-          snapshotId,
-          false,
-          markerWriter,
-        );
-        const catalog = catalogFromRows(marker, rows);
-        return {
-          ...catalog,
-          comments: [],
-          syncRuns: syncRunsFromRows(
-            syncRows,
-            catalog.workspace.syncedAt ?? new Date(0).toISOString(),
-          ),
-        };
-      } catch (error) {
-        console.warn(
-          "[atlas] ignored incomplete database snapshot",
-          marker.snapshotId,
-          error,
-        );
-      }
+  const markers = trustedMarkers(workspaceRows, wid);
+  let snapshotError: unknown;
+  for (const marker of markers) {
+    try {
+      const snapshotId = String(marker.snapshotId);
+      const markerWriter = realText(marker.writerEmail);
+      if (!markerWriter) continue;
+      const rows = await readSnapshotRows(
+        read,
+        wid,
+        snapshotId,
+        false,
+        markerWriter,
+      );
+      const catalog = catalogFromRows(marker, rows);
+      return {
+        ...catalog,
+        comments: [],
+        syncRuns: syncRunsFromRows(
+          syncRows,
+          catalog.workspace.syncedAt ?? new Date(0).toISOString(),
+        ),
+      };
+    } catch (error) {
+      snapshotError = error;
+      console.warn(
+        "[atlas] ignored incomplete database snapshot",
+        marker.snapshotId,
+        error,
+      );
     }
-    return null;
-  } catch (error) {
-    console.warn("[atlas] loadFromDb failed", error);
-    return null;
   }
+  if (markers.length > 0 && snapshotError) {
+    throw new Error("No validated snapshot could be loaded.", {
+      cause: snapshotError,
+    });
+  }
+  return null;
+  });
 }
 
 export async function loadHistoricalSnapshotFromDb(
   isPreview: boolean,
   snapshotId: string,
+  targetWorkspaceId?: string,
 ): Promise<HistoricalSnapshot | undefined> {
   if (isPreview || !snapshotId) return undefined;
   const data = await dataApi();
-  const wid = workspaceId();
+  const wid = workspaceId(targetWorkspaceId);
   const read = readerFor(data);
   const workspaceRows = await readTrustedWorkspaceMarkers(
     read,
@@ -2142,6 +2894,7 @@ export async function loadHistoryFromDb(
   isPreview: boolean,
   currentData: AtlasData,
   limit = ATLAS_CONFIG.snapshotRetentionCount,
+  targetWorkspaceId?: string,
 ): Promise<AtlasHistory> {
   const cap = Math.max(0, Math.floor(limit));
   if (cap === 0) return buildAtlasHistory([]);
@@ -2159,7 +2912,7 @@ export async function loadHistoryFromDb(
   }
 
   const data = await dataApi();
-  const wid = workspaceId();
+  const wid = workspaceId(targetWorkspaceId);
   const read = readerFor(data);
   const workspaceRows = await readTrustedWorkspaceMarkers(read, wid);
   const currentTime = Date.parse(current.syncedAt);

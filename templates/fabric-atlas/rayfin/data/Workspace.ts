@@ -1,5 +1,5 @@
 import { entity, authenticated, uuid, text, int, date } from '@microsoft/rayfin-core';
-import { SYNC_WRITER_SUBJECT } from './sync-policy.js';
+import { syncWriterEmailPolicy, syncWriterPolicy } from './sync-policy.js';
 
 /**
  * A Fabric workspace that Fabric Atlas has indexed. One row is written per
@@ -8,24 +8,27 @@ import { SYNC_WRITER_SUBJECT } from './sync-policy.js';
 @entity()
 @authenticated('read')
 @authenticated('delete', {
-  policy: (claims) => claims.sub.eq(SYNC_WRITER_SUBJECT),
+  policy: (claims) => syncWriterPolicy(claims),
 })
 @authenticated('create', {
   policy: (claims, item) =>
-    claims.email
-      .eq(item.writerEmail)
-      .and(claims.sub.eq(SYNC_WRITER_SUBJECT)),
+    syncWriterEmailPolicy(claims, item.writerEmail),
 })
 export class Workspace {
   @uuid() id!: string;
   @uuid({ optional: true }) snapshotId?: string;
+  @text({ max: 64, optional: true }) publicationHash?: string;
   @text({ max: 160, optional: true }) writerEmail?: string;
   @text({ max: 200, optional: true }) deploymentId?: string;
   @text({ max: 4000, optional: true }) syncSectionsJson?: string;
+  /** Versioned per-workspace governance rollup used by the domain views. */
+  @text({ max: 4000, optional: true }) governanceSummaryJson?: string;
   @text({ max: 100 }) fabricId!: string;
   @text({ max: 200 }) displayName!: string;
   @text({ max: 120, optional: true }) capacity?: string;
   @text({ max: 120, optional: true }) region?: string;
+  /** Fabric domain id, or "unassigned" when the workspace has no domain. */
+  @text({ max: 64, optional: true }) fabricDomainId?: string;
   @int({ optional: true }) itemCount?: number;
   @int({ optional: true }) edgeCount?: number;
   @int({ optional: true }) principalCount?: number;

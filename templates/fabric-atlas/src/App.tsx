@@ -6,6 +6,8 @@
 //-----------------------------------------------------------------------
 
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -18,70 +20,164 @@ import {
   Activity,
   BarChart3,
   Boxes,
+  Cable,
   Compass,
   FolderTree,
+  Globe,
   Info,
   KeyRound,
   Menu,
   Moon,
+  Plug,
   RefreshCw,
   Rows3,
   Search,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Sun,
+  UserRound,
   Waypoints,
   X,
 } from "lucide-react";
 
 import { useThemeContext } from "@/hooks/theme.context";
 import { useAtlas } from "./atlas/store";
+import { ExternalLineageProvider } from "./atlas/external-lineage-store";
 import { CommandPalette } from "./atlas/components/CommandPalette";
-import { SynchronizationProgress } from "./atlas/components/SynchronizationProgress";
+import { ScoutChatProvider } from "./atlas/scout-chat";
+import { SyncRunCompact, SyncRunProgressLine } from "./atlas/components/SyncRunStatus";
 import {
   navigationForSearch,
   type AtlasFocusRequest,
+  navigationForSavedView,
   type AtlasNavigation,
   type Tab,
+  type WorkspaceSection,
 } from "./atlas/navigation";
 import {
   parseAtlasLocation,
   urlForNavigation,
 } from "./atlas/routing";
 import { Avatar, cn } from "./atlas/ui";
-import {
-  relativeTime,
-  type AtlasData,
-} from "./atlas/model";
+import { type AtlasData } from "./atlas/model";
 import { buildSearchIndex } from "./atlas/search";
+import {
+  CATALOG_SEARCH_FEATURE_ID,
+  catalogSearchAvailability,
+  searchOneLakeCatalog,
+} from "./atlas/catalog-search";
+import { isFeatureEnabled } from "./atlas/feature-flags";
 import { workspaceDetailLabel } from "./atlas/workspace-display";
+import {
+  captureWorkspaceFocus,
+  DRAWER_WORKSPACE_SELECT_ID,
+  HEADER_WORKSPACE_SELECT_ID,
+  restoreWorkspaceFocus,
+  WorkspaceSwitchContext,
+  type WorkspaceFocusCapture,
+} from "./atlas/workspace-switch";
+import { WorkspaceSelector } from "./atlas/components/WorkspaceSelector";
+import { DomainFilter } from "./atlas/components/DomainFilterPopover";
+import { SnapshotExportPopover } from "./atlas/components/SnapshotExportPopover";
 import {
   isDisplayDensity,
   useDisplayPreference,
 } from "./atlas/display-preferences";
 
-import { OverviewView } from "./atlas/views/Overview";
-import { MapView } from "./atlas/views/Map";
-import { CatalogView } from "./atlas/views/Catalog";
-import { AssetCatalogView } from "./atlas/views/AssetCatalog";
-import { AccessView } from "./atlas/views/Access";
-import { GovernanceCenterView } from "./atlas/views/GovernanceCenter";
-import { JobsView } from "./atlas/views/Jobs";
-import { WorkspaceHubView } from "./atlas/views/WorkspaceHub";
-import { AboutView } from "./atlas/views/About";
 import { AtlasBootView, FirstSyncView } from "./atlas/views/FirstSync";
 
 export type { Tab } from "./atlas/navigation";
 
+const overviewLoader = () => import("./atlas/views/Overview");
+const mapLoader = () => import("./atlas/views/Map");
+const externalLoader = () => import("./atlas/views/ExternalLineage");
+const catalogLoader = () => import("./atlas/views/Catalog");
+const assetCatalogLoader = () => import("./atlas/views/AssetCatalog");
+const accessLoader = () => import("./atlas/views/Access");
+const governanceLoader = () => import("./atlas/views/GovernanceCenter");
+const connectionsLoader = () => import("./atlas/views/Connections");
+const jobsLoader = () => import("./atlas/views/Jobs");
+const workspaceLoader = () => import("./atlas/views/WorkspaceHub");
+const mcpLoader = () => import("./atlas/views/Mcp");
+const scoutLoader = () => import("./atlas/views/Scout");
+const aboutLoader = () => import("./atlas/views/About");
+
+const OverviewView = lazy(() =>
+  overviewLoader().then((module) => ({ default: module.OverviewView })),
+);
+const MapView = lazy(() =>
+  mapLoader().then((module) => ({ default: module.MapView })),
+);
+const ExternalLineageView = lazy(() =>
+  externalLoader().then((module) => ({ default: module.ExternalLineageView })),
+);
+const CatalogView = lazy(() =>
+  catalogLoader().then((module) => ({ default: module.CatalogView })),
+);
+const AssetCatalogView = lazy(() =>
+  assetCatalogLoader().then((module) => ({
+    default: module.AssetCatalogView,
+  })),
+);
+const AccessView = lazy(() =>
+  accessLoader().then((module) => ({ default: module.AccessView })),
+);
+const GovernanceCenterView = lazy(() =>
+  governanceLoader().then((module) => ({
+    default: module.GovernanceCenterView,
+  })),
+);
+const ConnectionsView = lazy(() =>
+  connectionsLoader().then((module) => ({ default: module.ConnectionsView })),
+);
+const JobsView = lazy(() =>
+  jobsLoader().then((module) => ({ default: module.JobsView })),
+);
+const WorkspaceHubView = lazy(() =>
+  workspaceLoader().then((module) => ({
+    default: module.WorkspaceHubView,
+  })),
+);
+const McpView = lazy(() =>
+  mcpLoader().then((module) => ({ default: module.McpView })),
+);
+const ScoutView = lazy(() =>
+  scoutLoader().then((module) => ({ default: module.ScoutView })),
+);
+const ScoutDock = lazy(() =>
+  scoutLoader().then((module) => ({ default: module.ScoutDock })),
+);
+const AboutView = lazy(() =>
+  aboutLoader().then((module) => ({ default: module.AboutView })),
+);
+
+const VIEW_LOADERS: Partial<Record<Tab, () => Promise<unknown>>> = {
+  overview: overviewLoader,
+  map: mapLoader,
+  external: externalLoader,
+  catalog: catalogLoader,
+  assets: assetCatalogLoader,
+  access: accessLoader,
+  governance: governanceLoader,
+  connections: connectionsLoader,
+  jobs: jobsLoader,
+  workspace: workspaceLoader,
+  mcp: mcpLoader,
+  scout: scoutLoader,
+  about: aboutLoader,
+};
+
 const NAV_GROUPS: {
   label: string;
-  items: { id: Tab; label: string; icon: typeof Compass }[];
+  items: { id: Tab; label: string; icon: typeof Compass; badge?: string }[];
 }[] = [
   {
     label: "Explore",
     items: [
       { id: "overview", label: "Overview", icon: BarChart3 },
       { id: "map", label: "Map & lineage", icon: Waypoints },
+      { id: "external", label: "External lineage", icon: Globe },
       { id: "catalog", label: "Catalog", icon: FolderTree },
       { id: "assets", label: "Asset Catalog", icon: Boxes },
     ],
@@ -91,6 +187,8 @@ const NAV_GROUPS: {
     items: [
       { id: "governance", label: "Governance Center", icon: ShieldCheck },
       { id: "access", label: "Access Review", icon: KeyRound },
+      { id: "connections", label: "Connections", icon: Cable },
+      { id: "scout", label: "Atlas Scout", icon: Sparkles },
     ],
   },
   {
@@ -102,10 +200,22 @@ const NAV_GROUPS: {
   },
   {
     label: "System",
-    items: [{ id: "about", label: "About", icon: Info }],
+    items: [
+      { id: "mcp", label: "MCP", icon: Plug },
+      { id: "about", label: "About", icon: Info },
+    ],
   },
 ];
 const NAV = NAV_GROUPS.flatMap((group) => group.items);
+
+// Sidebar shortcut that opens Governance findings scoped to the user's items.
+const MY_ITEMS_SHORTCUT = {
+  group: "Govern",
+  label: "My items",
+  icon: UserRound,
+  navigation: () =>
+    navigationForSavedView("governance", { section: "findings", mine: true }),
+};
 
 function SidebarContent({
   tab,
@@ -116,9 +226,11 @@ function SidebarContent({
   tab: Tab;
   data: AtlasData;
   mobile?: boolean;
-  onNavigate: (tab: Tab) => void;
+  onNavigate: (target: Tab | AtlasNavigation) => void;
 }) {
   const workspaceDetail = workspaceDetailLabel(data.workspace);
+  const { workspaceScopes } = useAtlas();
+  const switchable = workspaceScopes.length > 1;
 
   return (
     <>
@@ -154,11 +266,13 @@ function SidebarContent({
               {group.label}
             </div>
             <div className="flex flex-col gap-[2px]">
-              {group.items.map(({ id, label, icon: Icon }) => (
+              {group.items.map(({ id, label, icon: Icon, badge }) => (
                 <button
                   key={id}
                   type="button"
                   onClick={() => onNavigate(id)}
+                  onMouseEnter={() => void VIEW_LOADERS[id]?.()}
+                  onFocus={() => void VIEW_LOADERS[id]?.()}
                   aria-current={tab === id ? "page" : undefined}
                   className={cn(
                     "relative flex items-center gap-[10px] rounded-md px-[10px] py-[7px] text-left text-[13px] font-medium transition-colors",
@@ -169,8 +283,25 @@ function SidebarContent({
                 >
                   <Icon size={17} />
                   {label}
+                  {badge && (
+                    <span className="ml-auto rounded-sm bg-primary/10 px-[5px] text-[10px] font-semibold text-brand-foreground">
+                      {badge}
+                    </span>
+                  )}
                 </button>
               ))}
+              {group.label === MY_ITEMS_SHORTCUT.group && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate(MY_ITEMS_SHORTCUT.navigation())}
+                  onMouseEnter={() => void VIEW_LOADERS.governance?.()}
+                  title="Governance findings, radar and coverage scoped to items you own"
+                  className="relative flex items-center gap-[10px] rounded-md px-[10px] py-[7px] text-left text-[13px] font-medium text-foreground/75 transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <MY_ITEMS_SHORTCUT.icon size={17} />
+                  {MY_ITEMS_SHORTCUT.label}
+                </button>
+              )}
             </div>
           </div>
         ))}
@@ -181,9 +312,18 @@ function SidebarContent({
           <div className="text-[10px] font-semibold uppercase tracking-[0.08em]">
             Fabric workspace
           </div>
-          <div className="mt-[2px] text-[13px] font-bold text-foreground">
-            {data.workspace.displayName}
-          </div>
+          {mobile && switchable ? (
+            <WorkspaceSelector
+              id={DRAWER_WORKSPACE_SELECT_ID}
+              compact
+              hideWhenSingle
+              className="mt-[4px]"
+            />
+          ) : (
+            <div className="mt-[2px] text-[13px] font-bold text-foreground">
+              {data.workspace.displayName}
+            </div>
+          )}
           {workspaceDetail && (
             <div className="mt-[4px] text-[11px]">{workspaceDetail}</div>
           )}
@@ -208,6 +348,9 @@ function App() {
   const [focus, setFocus] = useState<AtlasFocusRequest | undefined>(
     initialNavigation.focus,
   );
+  const [workspaceSection, setWorkspaceSection] = useState<
+    WorkspaceSection | undefined
+  >(initialNavigation.focus?.workspaceSection);
   const [commandOpen, setCommandOpen] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
@@ -220,18 +363,21 @@ function App() {
     sync,
     cancelSync,
     syncing,
-    syncProgress,
-    syncStage,
-    syncStartedAt,
-    syncError,
     configured,
     canSync,
-    lastSyncedAt,
     currentUser,
     isPreview,
     hasData,
     requiresDeploymentSync,
+    workspaceScopes,
+    activeWorkspaceId,
+    selectWorkspace,
   } = useAtlas();
+  const workspaceSwitchable = workspaceScopes.length > 1;
+  const pendingWorkspaceFocus = useRef<WorkspaceFocusCapture | undefined>(
+    undefined,
+  );
+  const suppressRouteFocus = useRef(false);
   const density = useDisplayPreference(
     currentUser.id,
     data.workspace.fabricId,
@@ -245,7 +391,15 @@ function App() {
       delete document.documentElement.dataset.atlasDensity;
     };
   }, [density.value]);
-  const workspaceSearchIndex = useMemo(() => buildSearchIndex(data), [data]);
+  const workspaceSearchIndex = useMemo(
+    () => (commandOpen ? buildSearchIndex(data) : []),
+    [commandOpen, data],
+  );
+  const catalogAvailability = catalogSearchAvailability({
+    enabled: isFeatureEnabled(CATALOG_SEARCH_FEATURE_ID),
+    isPreview,
+    canSync,
+  });
 
   useEffect(() => {
     const openSearch = (event: KeyboardEvent) => {
@@ -269,6 +423,11 @@ function App() {
     document.title = `${label} | Fabric Atlas`;
     if (initialFocusPending.current) {
       initialFocusPending.current = false;
+      return;
+    }
+    // A workspace switch re-reads the route; the switching control keeps focus.
+    if (suppressRouteFocus.current) {
+      suppressRouteFocus.current = false;
       return;
     }
     if (tab === "catalog" && focus?.itemId) return;
@@ -306,6 +465,7 @@ function App() {
       const navigation = parseAtlasLocation(window.location);
       setTab(navigation.tab);
       setFocus(navigation.focus);
+      setWorkspaceSection(navigation.focus?.workspaceSection);
     };
     window.addEventListener("hashchange", onHash);
     window.addEventListener("popstate", onHash);
@@ -335,12 +495,16 @@ function App() {
       );
       setTab(next.tab);
       setFocus(next.focus);
+      setWorkspaceSection(next.focus?.workspaceSection);
       setNavOpen(false);
     },
     [],
   );
 
   const replaceViewState = useCallback((navigation: AtlasNavigation) => {
+    if (navigation.tab === "workspace") {
+      setWorkspaceSection(navigation.focus?.workspaceSection);
+    }
     window.history.replaceState(
       null,
       "",
@@ -348,14 +512,84 @@ function App() {
     );
   }, []);
 
-  const nav = (t: Tab) => navigate(t);
+  const switchWorkspace = useCallback(
+    (workspaceId: string, focusId?: string) => {
+      if (
+        syncing ||
+        workspaceId === activeWorkspaceId ||
+        !workspaceScopes.some((scope) => scope.id === workspaceId)
+      ) {
+        selectWorkspace(workspaceId);
+        return;
+      }
+      // Retain screen filters, but never replay entities from another workspace.
+      const url = new URL(window.location.href);
+      for (const key of [
+        "item", "table", "tables", "object", "dax", "source", "objectKind", "expand",
+        "catalog.item", "assets.item", "assets.table", "assets.object", "assets.objectId", "assets.objectKind",
+        "access.item", "access.principal", "jobs.item", "jobs.job",
+        "workspace.item", "workspace.comment", "governance.current", "governance.baseline",
+        "xray.model", "xray.object", "tm.from", "tm.to", "tm.item", "tm.candidate",
+      ]) url.searchParams.delete(key);
+      window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+      const navigation = parseAtlasLocation(window.location);
+      suppressRouteFocus.current = true;
+      window.requestAnimationFrame(() => {
+        suppressRouteFocus.current = false;
+      });
+      pendingWorkspaceFocus.current = captureWorkspaceFocus(focusId);
+      setTab(navigation.tab);
+      setFocus(navigation.focus);
+      setWorkspaceSection(navigation.focus?.workspaceSection);
+      setNavOpen(false);
+      selectWorkspace(workspaceId);
+    },
+    [activeWorkspaceId, selectWorkspace, syncing, workspaceScopes],
+  );
+
+  const activeSnapshotLoaded =
+    isPreview ||
+    (!hydrating &&
+      data.workspace.fabricId.toLowerCase() === activeWorkspaceId);
+  useEffect(() => {
+    const capture = pendingWorkspaceFocus.current;
+    if (!capture || !activeSnapshotLoaded) return;
+    let frame = 0;
+    let attempts = 0;
+    const restore = () => {
+      if (pendingWorkspaceFocus.current !== capture) return;
+      if (restoreWorkspaceFocus(capture)) {
+        pendingWorkspaceFocus.current = undefined;
+        return;
+      }
+      attempts += 1;
+      if (attempts < 30) {
+        frame = window.requestAnimationFrame(restore);
+        return;
+      }
+      pendingWorkspaceFocus.current = undefined;
+      const active = document.activeElement;
+      if (!active || active === document.body) mainRef.current?.focus();
+    };
+    frame = window.requestAnimationFrame(restore);
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeSnapshotLoaded, activeWorkspaceId]);
+
+  const nav = (target: Tab | AtlasNavigation) => navigate(target);
 
   if (!isPreview && hydrating) return <AtlasBootView />;
   if (!isPreview && (!hasData || requiresDeploymentSync)) {
-    return <FirstSyncView />;
+    return (
+      <WorkspaceSwitchContext.Provider value={switchWorkspace}>
+        <FirstSyncView />
+      </WorkspaceSwitchContext.Provider>
+    );
   }
 
   return (
+    <ExternalLineageProvider>
+    <ScoutChatProvider>
+    <WorkspaceSwitchContext.Provider value={switchWorkspace}>
     <Dialog.Root open={navOpen} onOpenChange={setNavOpen}>
     <div className="atlas-shell-canvas relative flex h-screen overflow-hidden text-foreground">
       <button
@@ -379,7 +613,7 @@ function App() {
       {/* Main */}
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="atlas-toolbar relative flex min-h-[52px] shrink-0 items-center justify-between border-b border-border bg-card px-m shadow-fabric-2 sm:px-l lg:px-xl">
-          <div className="flex min-w-0 items-center gap-[8px]">
+          <div className="flex min-w-0 flex-1 items-center gap-[8px]">
             <Dialog.Trigger asChild>
               <button
                 type="button"
@@ -389,14 +623,33 @@ function App() {
                 <Menu size={17} />
               </button>
             </Dialog.Trigger>
-            <div className="truncate text-[12px] text-muted-foreground sm:text-[13px]">
-              <span className="hidden sm:inline">Fabric · </span>
-              <b className="text-foreground">{data.workspace.displayName}</b>
-              <span className="hidden sm:inline">
-                {" "}
-                · {NAV.find((n) => n.id === tab)?.label}
-              </span>
-            </div>
+            {workspaceSwitchable ? (
+              <div className="flex min-w-0 items-center gap-xs text-[12px] text-muted-foreground sm:text-[13px]">
+                <span className="hidden shrink-0 sm:inline">Fabric ·</span>
+                <b className="min-w-0 truncate text-foreground md:hidden">
+                  {data.workspace.displayName}
+                </b>
+                <WorkspaceSelector
+                  id={HEADER_WORKSPACE_SELECT_ID}
+                  compact
+                  hideWhenSingle
+                  className="hidden max-w-[36rem] md:flex"
+                />
+                <span className="hidden shrink-0 xl:inline">
+                  · {NAV.find((n) => n.id === tab)?.label}
+                </span>
+              </div>
+            ) : (
+              <div className="flex min-w-0 items-center gap-xs truncate text-[12px] text-muted-foreground sm:text-[13px]">
+                <DomainFilter className="hidden md:inline-flex" />
+                <span className="hidden sm:inline">Fabric · </span>
+                <b className="text-foreground">{data.workspace.displayName}</b>
+                <span className="hidden sm:inline">
+                  {" "}
+                  · {NAV.find((n) => n.id === tab)?.label}
+                </span>
+              </div>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-[8px] sm:gap-[12px] lg:gap-[14px]">
             <button
@@ -418,22 +671,18 @@ function App() {
             >
               <Search className="icon-size-200" />
             </button>
-            <span
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-              className={cn(
-                "hidden max-w-[240px] truncate text-[12px] text-muted-foreground sm:inline",
-                syncError && !syncing && "text-destructive",
-              )}
-              title={syncError}
-            >
-              {syncing
-                ? `${syncStage} · ${syncProgress}%`
-                : syncError
-                  ? `Sync failed: ${syncError}`
-                  : `synced ${relativeTime(lastSyncedAt)}`}
-            </span>
+            {hasData && <SnapshotExportPopover data={data} />}
+            <SyncRunCompact
+              onOpenDetails={() =>
+                navigate({
+                  tab: "workspace",
+                  focus: {
+                    requestId: crypto.randomUUID(),
+                    workspaceSection: "synchronization",
+                  },
+                })
+              }
+            />
             <button
               type="button"
               onClick={() => {
@@ -488,16 +737,8 @@ function App() {
             </button>
             <Avatar name={currentUser.name} size={30} />
           </div>
+          <SyncRunProgressLine />
         </header>
-        {(syncing || syncProgress > 0) && (
-          <SynchronizationProgress
-            key={syncStartedAt}
-            progress={syncProgress}
-            stage={syncStage}
-            active={syncing}
-            variant="banner"
-          />
-        )}
         {density.error && (
           <p role="status" className="border-b border-status-warning/30 bg-status-warning/10 px-l py-s text-200 text-foreground">
             {density.error}
@@ -519,8 +760,19 @@ function App() {
               transition={{ duration: 0.16, ease: "easeOut" }}
               className="h-full"
             >
+              <Suspense
+                fallback={
+                  <div
+                    role="status"
+                    className="flex h-full min-h-64 items-center justify-center text-300 text-muted-foreground"
+                  >
+                    Loading Fabric Atlas view...
+                  </div>
+                }
+              >
               {tab === "overview" && <OverviewView onOpen={navigate} />}
               {tab === "map" && <MapView />}
+              {tab === "external" && <ExternalLineageView />}
               {tab === "catalog" && (
                 <CatalogView
                   focus={focus}
@@ -552,19 +804,31 @@ function App() {
                   onStateChange={replaceViewState}
                 />
               )}
+              {tab === "connections" && (
+                <ConnectionsView
+                  focus={focus}
+                  onNavigate={navigate}
+                  onStateChange={replaceViewState}
+                />
+              )}
               {tab === "jobs" && (
                 <JobsView
                   focus={focus}
                   onStateChange={replaceViewState}
+                  onNavigate={navigate}
                 />
               )}
               {tab === "workspace" && (
                 <WorkspaceHubView
                   focus={focus}
+                  section={workspaceSection}
                   onStateChange={replaceViewState}
                 />
               )}
+              {tab === "mcp" && <McpView />}
+              {tab === "scout" && <ScoutView />}
               {tab === "about" && <AboutView />}
+              </Suspense>
             </motion.div>
           </AnimatePresence>
         </main>
@@ -574,7 +838,30 @@ function App() {
         open={commandOpen}
         onClose={() => setCommandOpen(false)}
         onSelect={(result) => navigate(navigationForSearch(result))}
+        onOpenXRay={(result) =>
+          navigate({
+            tab: "map",
+            focus: {
+              requestId: crypto.randomUUID(),
+              itemId: result.target.itemId,
+              tableName: result.target.tableName,
+              objectName: result.target.objectName ?? result.title,
+              objectKind: result.target.objectKind,
+              filters: { view: "xray" },
+            },
+          })
+        }
+        catalogSearch={
+          catalogAvailability === "disabled"
+            ? undefined
+            : { availability: catalogAvailability, search: searchOneLakeCatalog }
+        }
       />
+      {tab !== "scout" && !isPreview && (
+        <Suspense fallback={null}>
+          <ScoutDock onExpand={() => nav("scout")} />
+        </Suspense>
+      )}
     </div>
       {navOpen && (
         <Dialog.Portal>
@@ -604,6 +891,9 @@ function App() {
         </Dialog.Portal>
       )}
     </Dialog.Root>
+    </WorkspaceSwitchContext.Provider>
+    </ScoutChatProvider>
+    </ExternalLineageProvider>
   );
 }
 

@@ -3,6 +3,7 @@
 // data model. See the "Why a Fabric User Data Function?" note in the README for
 // why this hop through a server-side function is required.
 
+import { parseGovernanceEvidence } from "./governance-evidence";
 import { ATLAS_CONFIG, getUdfUrl, validateUdfUrl } from "./config";
 import { normalizeLineageEdges } from "./lineage";
 import {
@@ -30,6 +31,8 @@ import {
   type ConfigKV,
   type AccessLevel,
   type ModelTableSchema,
+  type ModelExpressionStatus,
+  type SemanticModelEvidence,
 } from "./model";
 
 /* -------------------------------- MSAL --------------------------------- */
@@ -65,15 +68,23 @@ interface MsalResult {
   account?: MsalAccount | null;
 }
 
-// Loosely typed to avoid pulling MSAL types into the module graph eagerly.
-let msalApp: {
-  initialize: () => Promise<void>;
+export interface AtlasMsalClient {
   getAllAccounts: () => MsalAccount[];
-  acquireTokenSilent: (r: unknown) => Promise<MsalResult>;
-  ssoSilent: (r: unknown) => Promise<MsalResult>;
-  acquireTokenPopup: (r: unknown) => Promise<MsalResult>;
+  acquireTokenSilent: (request: unknown) => Promise<MsalResult>;
+  ssoSilent: (request: unknown) => Promise<MsalResult>;
+  acquireTokenPopup: (request: unknown) => Promise<MsalResult>;
+}
+
+// Loosely typed to avoid pulling MSAL types into the module graph eagerly.
+let msalApp: AtlasMsalClient & {
+  initialize: () => Promise<void>;
+  handleRedirectPromise: () => Promise<MsalResult | null>;
 } | null = null;
 let msalInitPromise: Promise<void> | null = null;
+const MSAL_INTERACTION_RETRY_ATTEMPTS = 20;
+const MSAL_INTERACTION_RETRY_DELAY_MS = 250;
+const JOB_RUN_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function normalized(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -86,6 +97,20 @@ export function realText(value: unknown): string | undefined {
     return undefined;
   }
   return text;
+}
+
+export const UNASSIGNED_FABRIC_DOMAIN = "unassigned";
+
+/**
+ * Reads domain evidence from a collected workspace. Absence is only reported
+ * when the collector explicitly says so; older collectors stay unknown.
+ */
+export function fabricDomainIdFrom(
+  workspace: Record<string, unknown>,
+): string | undefined {
+  const domainId = realText(workspace.domainId);
+  if (domainId) return domainId.slice(0, 64);
+  return workspace.domainAssigned === false ? UNASSIGNED_FABRIC_DOMAIN : undefined;
 }
 
 function accountValues(account: MsalAccount): Set<string> {
@@ -136,10 +161,11 @@ function tokenForIdentity(
   result: MsalResult,
   identity: SyncIdentity,
   purpose: string,
+  expectedTenantId = ATLAS_CONFIG.tenantId,
 ): string {
   if (
     !result.account ||
-    !selectMsalAccount([result.account], identity, ATLAS_CONFIG.tenantId)
+    !selectMsalAccount([result.account], identity, expectedTenantId)
   ) {
     throw new Error(
       `The ${purpose} sign-in did not match the current Fabric user. The previous snapshot was preserved.`,
@@ -148,11 +174,121 @@ function tokenForIdentity(
   return result.accessToken;
 }
 
+function msalErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const code = (error as { errorCode?: unknown; code?: unknown }).errorCode ??
+    (error as { code?: unknown }).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+function interactionInProgress(error: unknown): boolean {
+  return msalErrorCode(error) === "interaction_in_progress";
+}
+
+async function waitForMsalInteraction(
+  milliseconds: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw new SyncCancelledError("Synchronization cancelled.");
+  }
+  await new Promise<void>((resolve, reject) => {
+    const finish = () => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, milliseconds);
+    const cancel = () => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      reject(new SyncCancelledError("Synchronization cancelled."));
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+export async function acquireMsalToken(
+  app: AtlasMsalClient,
+  identity: SyncIdentity,
+  scopes: string[],
+  purpose: string,
+  allowPopup: boolean,
+  expectedTenantId?: string,
+  signal?: AbortSignal,
+  wait: (milliseconds: number, signal?: AbortSignal) => Promise<void> =
+    waitForMsalInteraction,
+): Promise<string> {
+  const acquireSilently = async () => {
+    const account = selectMsalAccount(
+      app.getAllAccounts(),
+      identity,
+      expectedTenantId,
+    );
+    const result = account
+      ? await app.acquireTokenSilent({ scopes, account })
+      : await app.ssoSilent({ scopes, loginHint: identity.email });
+    return tokenForIdentity(
+      result,
+      identity,
+      purpose,
+      expectedTenantId,
+    );
+  };
+  const waitForExistingInteraction = async (initialError: unknown) => {
+    let lastError = initialError;
+    for (
+      let attempt = 0;
+      attempt < MSAL_INTERACTION_RETRY_ATTEMPTS;
+      attempt += 1
+    ) {
+      await wait(MSAL_INTERACTION_RETRY_DELAY_MS, signal);
+      try {
+        return await acquireSilently();
+      } catch (error) {
+        lastError = error;
+        if (!interactionInProgress(error)) throw error;
+      }
+    }
+    throw new Error(
+      "A sign-in interaction is still in progress. Complete it before retrying synchronization.",
+      { cause: lastError },
+    );
+  };
+
+  try {
+    return await acquireSilently();
+  } catch (error) {
+    if (interactionInProgress(error)) {
+      return waitForExistingInteraction(error);
+    }
+    if (!allowPopup) throw error;
+    try {
+      const result = await app.acquireTokenPopup({
+        scopes,
+        loginHint: identity.email,
+        prompt: "select_account",
+      });
+      return tokenForIdentity(
+        result,
+        identity,
+        purpose,
+        expectedTenantId,
+      );
+    } catch (popupError) {
+      if (interactionInProgress(popupError)) {
+        return waitForExistingInteraction(popupError);
+      }
+      throw popupError;
+    }
+  }
+}
+
 async function acquireToken(
   identity: SyncIdentity,
   scopes: string[],
   purpose: string,
   allowPopup: boolean,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (!identity.id && !identity.email) {
     throw new Error(
@@ -172,7 +308,10 @@ async function acquireToken(
         temporaryCacheLocation: "sessionStorage",
       },
     }) as unknown as typeof msalApp;
-    msalInitPromise = msalApp!.initialize();
+    msalInitPromise = (async () => {
+      await msalApp!.initialize();
+      await msalApp!.handleRedirectPromise();
+    })();
   }
   try {
     await msalInitPromise;
@@ -181,27 +320,15 @@ async function acquireToken(
     msalInitPromise = null;
     throw error;
   }
-  const account = selectMsalAccount(
-    msalApp!.getAllAccounts(),
+  return acquireMsalToken(
+    msalApp!,
     identity,
+    scopes,
+    purpose,
+    allowPopup,
     ATLAS_CONFIG.tenantId,
+    signal,
   );
-  try {
-    const res = account
-      ? await msalApp!.acquireTokenSilent({ scopes, account })
-      : await msalApp!.ssoSilent({ scopes, loginHint: identity.email });
-    return tokenForIdentity(res, identity, purpose);
-  } catch (error) {
-    if (!allowPopup) throw error;
-    // Silent SSO can be blocked inside the Fabric iframe (3rd-party cookies);
-    // force an explicit account choice rather than reusing another user's cache.
-    const res = await msalApp!.acquireTokenPopup({
-      scopes,
-      loginHint: identity.email,
-      prompt: "select_account",
-    });
-    return tokenForIdentity(res, identity, purpose);
-  }
 }
 
 const OPTIONAL_METADATA_TOKEN_SCOPES = {
@@ -230,11 +357,11 @@ const FABRIC_DISCOVERY_SCOPES = [
 ];
 
 export interface SyncRequestTokens {
+  collectorPlan?: string;
   fabricToken: string;
   definitionToken?: string;
   kustoToken?: string;
   sqlToken?: string;
-  storageToken?: string;
   deferEnrichment?: string;
   itemIds?: string;
   correlationId?: string;
@@ -256,6 +383,7 @@ async function acquireOptionalMetadataTokens(
   identity: SyncIdentity,
   allowPopup = true,
   signal?: AbortSignal,
+  selected?: ReadonlySet<keyof typeof OPTIONAL_METADATA_TOKEN_SCOPES>,
 ): Promise<Omit<SyncRequestTokens, "fabricToken">> {
   assertSyncActive(signal);
   const tokens: Omit<SyncRequestTokens, "fabricToken"> = {};
@@ -267,6 +395,7 @@ async function acquireOptionalMetadataTokens(
       (typeof OPTIONAL_METADATA_TOKEN_SCOPES)[keyof typeof OPTIONAL_METADATA_TOKEN_SCOPES],
     ]
   >) {
+    if (selected && !selected.has(name)) continue;
     try {
       assertSyncActive(signal);
       tokens[name] = await acquireToken(
@@ -274,6 +403,7 @@ async function acquireOptionalMetadataTokens(
         [request.scope],
         request.purpose,
         allowPopup,
+        signal,
       );
       assertSyncActive(signal);
     } catch (error) {
@@ -285,6 +415,36 @@ async function acquireOptionalMetadataTokens(
     }
   }
   return tokens;
+}
+
+/**
+ * Delegated Fabric token of the signed-in user for tenant admin APIs (domains,
+ * tags, tenant settings). Returns undefined when the user cannot consent.
+ */
+export async function acquireGovernanceToken(identity: SyncIdentity, signal?: AbortSignal): Promise<string | undefined> {
+  try {
+    const token = await acquireToken(identity, FABRIC_DISCOVERY_SCOPES, "Fabric admin governance", true, signal);
+    assertSyncActive(signal);
+    return token;
+  } catch (error) {
+    assertSyncActive(signal);
+    console.warn("[atlas] delegated governance token unavailable", error instanceof Error ? error.message : String(error));
+    return undefined;
+  }
+}
+
+/**
+ * Delegated token of the signed-in user for the Atlas Scout Fabric Data Agent.
+ * The first call may open a consent popup for DataAgent.Execute.All.
+ */
+export async function acquireScoutToken(identity: SyncIdentity, signal?: AbortSignal): Promise<string> {
+  return acquireToken(
+    identity,
+    ["https://analysis.windows.net/powerbi/api/DataAgent.Execute.All"],
+    "Atlas Scout",
+    true,
+    signal,
+  );
 }
 
 async function acquireFabricSyncToken(
@@ -299,6 +459,7 @@ async function acquireFabricSyncToken(
       FABRIC_DISCOVERY_SCOPES,
       "Fabric metadata",
       allowPopup,
+      signal,
     );
     assertSyncActive(signal);
     return token;
@@ -313,6 +474,7 @@ async function acquireFabricSyncToken(
       [ATLAS_CONFIG.scope],
       "Power BI",
       allowPopup,
+      signal,
     );
     assertSyncActive(signal);
     return token;
@@ -344,6 +506,7 @@ async function renewSyncTokens(
       [request.scope],
       request.purpose,
       false,
+      signal,
     );
     assertSyncActive(signal);
   }
@@ -354,6 +517,14 @@ async function renewSyncTokens(
 /* ----------------------------- UDF invoke ------------------------------ */
 
 export interface RawSync {
+  compatibilityVersion?: number;
+  compatibilityStage?: "scanner" | "items";
+  compatibilityCollectors?: Record<string, string[]>;
+  compatibilityStatus?: Record<
+    string,
+    Record<string, { status?: "complete" | "unsupported" | "failed"; code?: string }>
+  >;
+  collectorSources?: Record<string, { source: "rayfin" | "python-compatibility" | "python-rollback" | "unsupported"; code?: string }>;
   schemaVersion?: number;
   syncMode?: string;
   correlationId?: string;
@@ -417,8 +588,10 @@ export interface RawSync {
     }
   >;
   artifactMetadata?: Record<string, unknown>;
+  semanticModelEvidence?: Record<string, SemanticModelEvidence>;
   objectEdges?: unknown;
   objectLineage?: unknown;
+  governanceEvidence?: unknown;
   enrichmentItemIds?: string[];
   requestedItemIds?: string[];
   completedItemIds?: string[];
@@ -440,6 +613,9 @@ export interface RawSync {
         objectType?: string;
         description?: string;
         isHidden?: boolean;
+        expression?: string;
+        expr?: string;
+        expressionStatus?: ModelExpressionStatus;
       }>;
       measures?: Array<{
         name?: string;
@@ -448,6 +624,7 @@ export interface RawSync {
         objectType?: string;
         description?: string;
         isHidden?: boolean;
+        expressionStatus?: ModelExpressionStatus;
       }>;
       metadata?: unknown;
     }>
@@ -652,6 +829,18 @@ export function mergeSyncEnrichment(
       [...(current.lineage ?? []), ...(enrichment.lineage ?? [])],
       (edge) => [edge.source, edge.target, edge.relation].join("\u0000"),
     ),
+    access: uniqueBy(
+      [...(current.access ?? []), ...(enrichment.access ?? [])],
+      (grant) =>
+        [
+          grant.itemId,
+          grant.principalId ?? grant.principalEmail ?? grant.principalName,
+          grant.principalType,
+          grant.userType,
+          grant.tenantWide ?? false,
+          grant.accessRight,
+        ].join("\u0000"),
+    ),
     config: uniqueBy(
       [...(current.config ?? []), ...(enrichment.config ?? [])],
       (entry) =>
@@ -666,6 +855,10 @@ export function mergeSyncEnrichment(
       current.itemMetadata,
       enrichment.itemMetadata,
     ),
+    semanticModelEvidence: {
+      ...(current.semanticModelEvidence ?? {}),
+      ...(enrichment.semanticModelEvidence ?? {}),
+    },
     itemFailures: {
       ...(current.itemFailures ?? {}),
       ...(enrichment.itemFailures ?? {}),
@@ -1297,7 +1490,7 @@ export function isUdfTimeoutFailure(status: number, body: string): boolean {
 
 function retargetSyncFunction(url: string, functionName: string): string {
   return url.replace(
-    /\/(ping|sync_all|sync_items)(\/|:|\?|$)/i,
+    /\/(ping|sync_all|sync_items|sync_compatibility)(\/|:|\?|$)/i,
     `/${functionName}$2`,
   );
 }
@@ -1320,7 +1513,7 @@ const MAX_SINGLE_ITEM_SLICE_ATTEMPTS = 6;
 const SYNC_SLICE_TIMEOUT_MS = 195_000;
 const TOKEN_REFRESH_WINDOW_MS = 5 * 60_000;
 
-function assertSyncActive(signal?: AbortSignal): void {
+export function assertSyncActive(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new SyncCancelledError("Synchronization cancelled.");
   }
@@ -1385,7 +1578,7 @@ function syncItemTypeLabel(itemType: string): string {
 
 async function invokeSyncFunctionSlice(
   baseUrl: string,
-  functionName: "sync_all" | "sync_items",
+  functionName: "sync_all" | "sync_items" | "sync_compatibility",
   workspaceId: string,
   tokens: SyncRequestTokens,
   parameters: Partial<SyncRequestTokens>,
@@ -1513,6 +1706,58 @@ async function invokeSyncItemSlice(
   );
 }
 
+export type CompatibilityCollector =
+  | "itemDetails" | "lakehouseTables" | "reportPages" | "definitions"
+  | "kqlDataPlane" | "sqlDataPlane" | "jobs";
+
+export interface CompatibilityPlan {
+  version: 1;
+  stage: "scanner" | "items";
+  items: { id: string; type: string; collectors: CompatibilityCollector[] }[];
+  schemaItemIds: string[];
+}
+
+/** Per-run browser credential cache used only by explicitly planned Python gaps. */
+export function createCompatibilityInvoker(
+  workspaceId: string,
+  identity: SyncIdentity,
+  correlationId: string,
+  signal?: AbortSignal,
+): (plan: CompatibilityPlan) => Promise<RawSync> {
+  let tokens: SyncRequestTokens | undefined;
+  return async (plan) => {
+    assertSyncActive(signal);
+    const rawUrl = getUdfUrl();
+    if (!rawUrl) throw new Error("The required Python compatibility endpoint is not configured. The previous snapshot was preserved.");
+    const url = validateUdfUrl(rawUrl);
+    if (!tokens) {
+      tokens = {
+        fabricToken: await acquireFabricSyncToken(identity, true, signal),
+        correlationId,
+      };
+    }
+    const needed = new Set<keyof typeof OPTIONAL_METADATA_TOKEN_SCOPES>();
+    for (const item of plan.items) {
+      if (item.collectors.includes("kqlDataPlane") && !tokens.kustoToken) needed.add("kustoToken");
+    }
+    Object.assign(tokens, await acquireOptionalMetadataTokens(identity, true, signal, needed));
+    for (let attempt = 0; attempt < MAX_BASE_SLICE_ATTEMPTS; attempt++) {
+      assertSyncActive(signal);
+      tokens = await renewSyncTokens(identity, tokens, signal);
+      try {
+        return await invokeSyncFunctionSlice(
+          url, "sync_compatibility", workspaceId, tokens,
+          { collectorPlan: JSON.stringify(plan) }, signal,
+        );
+      } catch (error) {
+        if (!(error instanceof RetryableSyncSliceError) || attempt + 1 >= MAX_BASE_SLICE_ATTEMPTS || error.reason === "response-size") throw error;
+        await abortableDelay(Math.min(8_000, 1_000 * 2 ** attempt), signal);
+      }
+    }
+    throw new Error("The Python compatibility slice could not complete. The previous snapshot was preserved.");
+  };
+}
+
 export async function invokeSyncAll(
   workspaceId: string,
   identity: SyncIdentity,
@@ -1527,7 +1772,7 @@ export async function invokeSyncAll(
     );
   }
   const url = retargetSyncFunction(
-    validateUdfUrl(raw, workspaceId),
+    validateUdfUrl(raw),
     "sync_all",
   );
   assertSyncActive(signal);
@@ -1918,6 +2163,10 @@ export function mapSyncToAtlas(raw: RawSync, fallback: WorkspaceInfo): AtlasData
   const jobs: Job[] = (raw.jobs ?? []).map((j) => {
     const start = normalizeFabricTimestamp(j.startTimeUtc);
     const end = normalizeFabricTimestamp(j.endTimeUtc);
+    const runId =
+      typeof j.id === "string" && JOB_RUN_ID.test(j.id)
+        ? j.id.toLowerCase()
+        : undefined;
     return {
       itemFabricId: String(j.itemId ?? ""),
       itemName: String(j.itemDisplayName ?? j.itemId ?? ""),
@@ -1928,6 +2177,7 @@ export function mapSyncToAtlas(raw: RawSync, fallback: WorkspaceInfo): AtlasData
         start && end
           ? Math.max(0, Math.round((Date.parse(end) - Date.parse(start)) / 1000))
           : 0,
+      ...(runId ? { runId } : {}),
     };
   });
 
@@ -2130,12 +2380,15 @@ export function mapSyncToAtlas(raw: RawSync, fallback: WorkspaceInfo): AtlasData
         objectType: c.objectType,
         description: c.description,
         isHidden: c.isHidden,
+        expr: c.expression ?? c.expr,
+        expressionStatus: c.expressionStatus,
       })),
       measures: (t.measures ?? []).map((m) => ({
         name: String(m.name ?? ""),
         expr: m.expression ?? m.expr,
         description: m.description,
         isHidden: m.isHidden,
+        expressionStatus: m.expressionStatus,
       })),
       metadata:
         item && t.metadata != null
@@ -2180,6 +2433,22 @@ export function mapSyncToAtlas(raw: RawSync, fallback: WorkspaceInfo): AtlasData
   const suppliedObjectEdges =
     parseObjectLineagePayload(raw.objectEdges ?? raw.objectLineage)
       ?.objectEdges ?? [];
+  const semanticModelEvidence = Object.fromEntries(
+    Object.entries(raw.semanticModelEvidence ?? {})
+      .filter(([itemId]) => itemIds.has(itemId))
+      .map(([itemId, evidence]) => [
+        itemId,
+        {
+          relationships: evidence.relationships.map((relationship) => ({
+            ...relationship,
+          })),
+          dependencies: evidence.dependencies.map((dependency) => ({
+            ...dependency,
+          })),
+          expressionsOmitted: evidence.expressionsOmitted,
+        },
+      ]),
+  );
   const allObjectEdges = [...suppliedObjectEdges, ...derivedObjectEdges]
     .sort((left, right) =>
       [
@@ -2209,12 +2478,14 @@ export function mapSyncToAtlas(raw: RawSync, fallback: WorkspaceInfo): AtlasData
         index === 0 ||
         JSON.stringify(edge) !== JSON.stringify(values[index - 1]),
     );
+  const governanceEvidence = parseGovernanceEvidence(raw.governanceEvidence);
   const ws = (raw.workspace ?? {}) as Record<string, unknown>;
   const workspace: WorkspaceInfo = {
     fabricId: String(ws.id ?? fallback.fabricId),
     displayName: String(ws.displayName ?? fallback.displayName),
     capacity: realText(ws.capacityId) ?? fallback.capacity,
     region: realText(ws.capacityRegion) ?? fallback.region,
+    fabricDomainId: fabricDomainIdFrom(ws),
     syncedAt: normalizeFabricTimestamp(raw.syncedAt),
     syncSections: {
       ...(syncSections ?? {}),
@@ -2236,8 +2507,10 @@ export function mapSyncToAtlas(raw: RawSync, fallback: WorkspaceInfo): AtlasData
     jobs,
     config,
     schema,
+    semanticModelEvidence,
     itemMetadata,
     objectEdges: allObjectEdges,
+    ...(governanceEvidence ? { governanceEvidence } : {}),
     comments: [],
     syncRuns: [],
   };
