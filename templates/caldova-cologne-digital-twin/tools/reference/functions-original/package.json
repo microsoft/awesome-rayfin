@@ -10,7 +10,7 @@
     "clean": "rimraf dist"
   },
   "dependencies": {
-    "@microsoft/fabric-user-data-functions": "^1.36.0-alpha.1620"
+    "@microsoft/fabric-user-data-functions": "^2.1.0"
   },
   "devDependencies": {
     "rimraf": "^6.0.0",
