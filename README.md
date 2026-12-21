@@ -76,6 +76,7 @@ The CLI reads `rayfin-template.yml` at the repo root and presents an interactive
 
 | Sample | Description | Rayfin features | Stack |
 |--------|-------------|-----------------|-------|
+| **[Power BI Copilot Test Bench](https://github.com/kwahby/powerbi-copilot-testbench)** | Automated testing of Power BI Copilot answers: ask the same business questions of two versions of a semantic model through the Power BI MCP endpoint (preview), check every result against an expected DAX answer, and see what Prep data for AI changes. Includes Fabric runner notebooks, a deploy script and a synthetic Contoso sample. | Auth, Data, Static Hosting | React, TypeScript, Vite, Tailwind, Python |
 | **[Ray\|Works](https://github.com/sinedied/rayworks)** | A collection of complete enterprise apps for forms, live audience engagement, travel reporting, and data-driven presentations. | Auth, Data, Functions, Static Hosting | React, TypeScript, Vite, Tailwind |
 
 ---
